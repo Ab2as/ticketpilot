@@ -1,0 +1,155 @@
+"""Checks that the Alembic migrations apply, roll back and match the SQLAlchemy models.
+
+These tests need a running Postgres with pgvector (docker compose up postgres).
+"""
+
+import asyncio
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+from alembic.autogenerate import compare_metadata
+from alembic.config import Config
+from alembic.runtime.migration import MigrationContext
+from sqlalchemy import inspect, text
+from sqlalchemy.engine import Connection
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import create_async_engine
+
+from alembic import command
+from app import models  # noqa: F401  # registers all tables on Base.metadata
+from app.core.db import Base
+
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+
+EXPECTED_TABLES = {
+    "customers",
+    "orders",
+    "payments",
+    "shipments",
+    "tickets",
+    "agent_runs",
+    "actions",
+    "approvals",
+    "kb_chunks",
+    "eval_cases",
+    "eval_runs",
+}
+
+
+def _alembic_config(database_url: str) -> Config:
+    cfg = Config(str(BACKEND_DIR / "alembic.ini"))
+    cfg.set_main_option("script_location", str(BACKEND_DIR / "alembic"))
+    cfg.attributes["database_url"] = database_url
+    return cfg
+
+
+def _run_sync[T](database_url: str, fn: Callable[[Connection], T]) -> T:
+    """Run a sync callable against a fresh connection to the given database."""
+
+    async def _inner() -> T:
+        engine = create_async_engine(database_url)
+        try:
+            async with engine.connect() as conn:
+                result: T = await conn.run_sync(fn)
+                return result
+        finally:
+            await engine.dispose()
+
+    return asyncio.run(_inner())
+
+
+def _table_names(conn: Connection) -> set[str]:
+    return set(inspect(conn).get_table_names())
+
+
+def _has_vector_extension(conn: Connection) -> bool:
+    row = conn.execute(text("SELECT 1 FROM pg_extension WHERE extname = 'vector'")).first()
+    return row is not None
+
+
+def _index_names(conn: Connection) -> set[str]:
+    insp = inspect(conn)
+    return {
+        ix["name"]
+        for table in insp.get_table_names()
+        for ix in insp.get_indexes(table)
+        if ix["name"] is not None
+    }
+
+
+def test_upgrade_creates_all_tables_and_extension(empty_database_url: str) -> None:
+    command.upgrade(_alembic_config(empty_database_url), "head")
+
+    tables = _run_sync(empty_database_url, _table_names)
+    assert EXPECTED_TABLES <= tables
+    assert _run_sync(empty_database_url, _has_vector_extension)
+
+    indexes = _run_sync(empty_database_url, _index_names)
+    for name in (
+        "ix_orders_customer_id",
+        "ix_payments_order_id",
+        "ix_payments_gateway_ref",
+        "ix_shipments_order_id",
+        "ix_tickets_customer_id",
+        "ix_tickets_status_created_at",
+        "ix_agent_runs_ticket_id",
+        "ix_agent_runs_trace_id",
+        "ix_actions_run_id",
+        "ix_actions_status",
+        "ix_kb_chunks_embedding_hnsw",
+        "ix_eval_cases_source",
+        "ix_eval_runs_created_at",
+    ):
+        assert name in indexes, f"missing index {name}"
+
+
+def test_downgrade_removes_everything(empty_database_url: str) -> None:
+    cfg = _alembic_config(empty_database_url)
+    command.upgrade(cfg, "head")
+    command.downgrade(cfg, "base")
+
+    assert _run_sync(empty_database_url, _table_names) <= {"alembic_version"}
+    assert not _run_sync(empty_database_url, _has_vector_extension)
+
+
+def test_upgrade_after_downgrade_succeeds(empty_database_url: str) -> None:
+    cfg = _alembic_config(empty_database_url)
+    command.upgrade(cfg, "head")
+    command.downgrade(cfg, "base")
+    command.upgrade(cfg, "head")
+
+    assert EXPECTED_TABLES <= _run_sync(empty_database_url, _table_names)
+
+
+def test_models_match_migration(empty_database_url: str) -> None:
+    command.upgrade(_alembic_config(empty_database_url), "head")
+
+    def _diff(conn: Connection) -> list[Any]:
+        ctx = MigrationContext.configure(conn, opts={"compare_type": True})
+        return list(compare_metadata(ctx, Base.metadata))
+
+    assert _run_sync(empty_database_url, _diff) == []
+
+
+def test_negative_order_amount_is_rejected(empty_database_url: str) -> None:
+    command.upgrade(_alembic_config(empty_database_url), "head")
+
+    def _insert(conn: Connection) -> None:
+        customer_id = conn.execute(
+            text(
+                "INSERT INTO customers (name, email, plan, lifetime_value_paise) "
+                "VALUES ('Test', 'test@example.com', 'basic', 0) RETURNING id"
+            )
+        ).scalar_one()
+        conn.execute(
+            text(
+                "INSERT INTO orders (customer_id, items, amount_paise, status) "
+                "VALUES (:cid, '[]'::jsonb, -100, 'paid')"
+            ),
+            {"cid": customer_id},
+        )
+
+    with pytest.raises(IntegrityError):
+        _run_sync(empty_database_url, _insert)

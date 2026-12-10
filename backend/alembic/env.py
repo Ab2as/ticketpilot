@@ -6,10 +6,9 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from alembic import context
+from app import models  # noqa: F401  # registers all tables on Base.metadata
 from app.core.config import get_settings
 from app.core.db import Base
-
-# Import model modules here once they exist so autogenerate can see them.
 
 config = context.config
 if config.config_file_name is not None:
@@ -18,9 +17,15 @@ if config.config_file_name is not None:
 target_metadata = Base.metadata
 
 
+def _database_url() -> str:
+    # Tests pass a throwaway database through config.attributes; otherwise use app settings.
+    url = config.attributes.get("database_url")
+    return url if isinstance(url, str) else get_settings().database_url
+
+
 def run_migrations_offline() -> None:
     context.configure(
-        url=get_settings().database_url,
+        url=_database_url(),
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
@@ -36,7 +41,7 @@ def _do_run_migrations(connection: Connection) -> None:
 
 
 async def run_migrations_online() -> None:
-    engine = create_async_engine(get_settings().database_url, poolclass=pool.NullPool)
+    engine = create_async_engine(_database_url(), poolclass=pool.NullPool)
     async with engine.connect() as connection:
         await connection.run_sync(_do_run_migrations)
     await engine.dispose()
