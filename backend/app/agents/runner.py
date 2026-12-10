@@ -3,6 +3,7 @@
 import json
 import logging
 import time
+import traceback
 import uuid
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
@@ -55,10 +56,22 @@ def _log(event: str, ticket_id: uuid.UUID, run_id: uuid.UUID, **fields: Any) -> 
     logger.info(json.dumps(payload))
 
 
-def _log_exception(event: str, ticket_id: uuid.UUID, run_id: uuid.UUID) -> None:
-    """Background task errors: nobody else would see them. Ids and traceback only."""
-    payload = {"event": event, "ticket_id": str(ticket_id), "run_id": str(run_id)}
-    logger.exception(json.dumps(payload))
+def _log_exception(event: str, ticket_id: uuid.UUID, run_id: uuid.UUID, exc: Exception) -> None:
+    """Background task errors: nobody else would see them.
+
+    Logs the exception type and where it was raised, never its message or a traceback:
+    those can carry ticket text or DB parameters (draft reply, tool data).
+    """
+    frames = traceback.extract_tb(exc.__traceback__)
+    where = f"{frames[-1].filename}:{frames[-1].lineno}" if frames else None
+    payload = {
+        "event": event,
+        "ticket_id": str(ticket_id),
+        "run_id": str(run_id),
+        "error": type(exc).__name__,
+        "where": where,
+    }
+    logger.error(json.dumps(payload))
 
 
 class AgentRunner:
@@ -88,16 +101,16 @@ class AgentRunner:
         try:
             try:
                 result = await self._resolve(ticket_id, run_id)
-            except Exception:
+            except Exception as exc:
                 # A bug, not an LLM/tool failure (those are handled in the graph). The run is
-                # still saved and the ticket goes to a human. Logged with ids only.
-                _log_exception("agent_run_crashed", ticket_id, run_id)
+                # still saved and the ticket goes to a human.
+                _log_exception("agent_run_crashed", ticket_id, run_id, exc)
                 result = _handover("internal_error")
             latency_ms = round((time.perf_counter() - started) * 1000)
             try:
                 await self._save(ticket_id, run_id, result, latency_ms)
-            except Exception:
-                _log_exception("agent_run_save_failed", ticket_id, run_id)
+            except Exception as exc:
+                _log_exception("agent_run_save_failed", ticket_id, run_id, exc)
                 await self.bus.publish(
                     ticket_id, {"type": "done", "run_id": str(run_id), "outcome": "error"}
                 )

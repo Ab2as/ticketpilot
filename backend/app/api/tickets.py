@@ -1,9 +1,14 @@
 """Ticket endpoints: create a ticket and run the agent; stream the agent's steps as SSE.
 
-SECURITY: these endpoints have no authentication or rate limiting yet. Ticket IDs are random
-UUIDv4 (gen_random_uuid()), so a stream cannot be found by guessing, but anyone holding a
-ticket ID can read its steps, which include the customer's data. Add auth (customer or agent
-login, checked against ticket ownership) and rate limiting before any public deployment.
+SECURITY: no authentication or rate limiting yet. Local use only (docker-compose publishes
+the API on 127.0.0.1). The exposure today: anyone who can reach the API can POST a ticket
+with any customer's email, get its ID back, and stream that run. Random UUIDv4 ticket IDs do
+not help against this, because the caller creates the ticket. The stream leaves out raw tool
+data (see public_event), but the agent's thoughts and draft reply can still mention the
+customer's orders and payments. The 404 for an unknown email also reveals which emails are
+customers. Before any public deployment: authenticate callers, create tickets only for the
+logged-in customer (never from an email in the body), check the caller owns the ticket on
+every read, and rate-limit ticket creation (each one costs LLM calls).
 """
 
 import json
@@ -17,6 +22,7 @@ from pydantic import BaseModel, StringConstraints
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agents.events import public_event
 from app.agents.runner import AgentRunner
 from app.core.db import get_session
 from app.models.business import Customer
@@ -81,6 +87,7 @@ async def create_ticket(
 
 
 def _sse(event: dict[str, Any]) -> str:
+    event = public_event(event)
     return f"event: {event.get('type', 'message')}\ndata: {json.dumps(event, default=str)}\n\n"
 
 

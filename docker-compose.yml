@@ -28,7 +28,8 @@ services:
       # refuses a missing or short token, and that run is handed to a human.
       MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:-}
     ports:
-      - "${API_HOST_PORT:-8000}:8000"
+      # Localhost only: the API has no auth yet (see backend/app/api/tickets.py).
+      - "127.0.0.1:${API_HOST_PORT:-8000}:8000"
     depends_on:
       postgres:
         condition: service_healthy

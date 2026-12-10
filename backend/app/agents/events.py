@@ -14,6 +14,26 @@ from typing import Any
 Event = dict[str, Any]
 
 
+def public_event(event: Event) -> Event:
+    """The event as streamed: no raw tool data, tool errors or customer_id.
+
+    Full tool results stay in agent_runs.steps for reviewers. Thoughts and the draft reply
+    are still streamed and can mention customer data, so the stream needs auth anyway.
+    """
+    match event.get("type"):
+        case "tool_result":
+            public = {k: v for k, v in event.items() if k not in ("data", "error")}
+            data = event.get("data")
+            if isinstance(data, dict):
+                public["counts"] = {k: len(v) for k, v in data.items() if isinstance(v, list)}
+            return public
+        case "tool_call":
+            args = {k: v for k, v in event.get("args", {}).items() if k != "customer_id"}
+            return {**event, "args": args}
+        case _:
+            return event
+
+
 @dataclass
 class _Channel:
     events: list[Event] = field(default_factory=list)

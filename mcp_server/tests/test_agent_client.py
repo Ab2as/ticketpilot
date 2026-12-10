@@ -42,6 +42,11 @@ def test_compose_gives_api_the_token_and_server_url() -> None:
     assert api_env["MCP_URL"] == DOCKER_URL
 
 
+def test_compose_publishes_api_on_localhost_only() -> None:
+    api = yaml.safe_load(COMPOSE_FILE.read_text())["services"]["api"]
+    assert all(port.startswith("127.0.0.1:") for port in api["ports"])
+
+
 @pytest.fixture
 async def compose_app(read_only_engine: AsyncEngine, auth_token: str) -> AsyncIterator[ASGIApp]:
     server = build_server(async_sessionmaker(read_only_engine), FullTextKbSearcher())
