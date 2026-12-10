@@ -99,3 +99,8 @@ human approval and undo. Deployed on AWS (Free plan) with Terraform.
 - Never run `terraform apply` or `terraform destroy`; show me the plan instead
 - Never create paid AWS resources (NAT Gateway, load balancer, RDS, Secrets Manager)
   without asking; this project must stay within the AWS Free plan
+
+## Project plan
+Design details are in docs/PLAN.md. Read only the section relevant to the
+current task, not the whole file. AWS work happens last (week 6). Until then
+everything runs locally with Docker Compose.
