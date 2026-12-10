@@ -29,6 +29,14 @@ class Settings(BaseSettings):
     # Bearer token for the MCP endpoint. Optional here (the API loads this too); the MCP
     # server refuses to start without a strong one. SecretStr keeps it out of reprs and logs.
     mcp_auth_token: SecretStr | None = None
+    # Where the API's agent reaches the MCP server (in Docker: http://mcp-server:8001/mcp).
+    mcp_url: str = "http://127.0.0.1:8001/mcp"
+    mcp_tool_timeout_seconds: float = Field(default=10.0, gt=0)
+
+    # Agent limits: LLM decisions per run, retries for transient tool/LLM failures.
+    agent_max_steps: int = Field(default=6, ge=1, le=20)
+    agent_max_retries: int = Field(default=2, ge=0, le=5)
+    agent_retry_backoff_seconds: float = Field(default=0.5, ge=0)
 
 
 @lru_cache

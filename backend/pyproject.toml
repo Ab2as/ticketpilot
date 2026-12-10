@@ -12,6 +12,9 @@ dependencies = [
     "alembic>=1.14,<2",
     "pgvector>=0.3,<1",
     "httpx>=0.28,<1",
+    "langgraph>=1.3,<2",
+    # Same major version as mcp_server; the agent calls the MCP tools with its client.
+    "mcp>=2.3,<3",
     # Pinned to one major version: seed output depends on Faker's generators.
     "faker>=40,<41",
 ]

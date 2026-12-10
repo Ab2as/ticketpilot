@@ -21,11 +21,19 @@ services:
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-ticketpilot}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-ticketpilot}
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL_DOCKER:-http://host.docker.internal:11434}
+      # The agent's MCP client. Host header "mcp-server:8001" must match MCP_ALLOWED_HOSTS
+      # below (tested in mcp_server/tests/test_agent_client.py).
+      MCP_URL: http://mcp-server:8001/mcp
+      # Not required here (":?" would stop every service when unset); McpToolClient
+      # refuses a missing or short token, and that run is handed to a human.
+      MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:-}
     ports:
       - "${API_HOST_PORT:-8000}:8000"
     depends_on:
       postgres:
         condition: service_healthy
+      mcp-server:
+        condition: service_started
     extra_hosts:
       - "host.docker.internal:host-gateway"
 

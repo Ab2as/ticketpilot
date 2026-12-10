@@ -1,0 +1,181 @@
+"""Runs the resolver for one ticket, streams its steps and saves the run in agent_runs."""
+
+import json
+import logging
+import time
+import uuid
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
+from typing import Any
+
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.agents.events import RunEventBus
+from app.agents.graph import NEEDS_HUMAN_REPLY, AgentResult, TicketContext, run_resolver
+from app.agents.mcp_client import McpConfigError, McpToolClient, ToolClient, ToolUnavailableError
+from app.core.config import Settings
+from app.core.llm import LLMProvider
+from app.models.enums import TicketStatus
+from app.models.support import AgentRun, Ticket
+
+logger = logging.getLogger("ticketpilot.agent")
+
+ToolsFactory = Callable[[], AbstractAsyncContextManager[ToolClient]]
+
+
+def mcp_tools_factory(settings: Settings) -> ToolsFactory:
+    """A fresh MCP session per run. A missing token fails the run (needs human), not startup."""
+
+    def factory() -> AbstractAsyncContextManager[ToolClient]:
+        return McpToolClient(
+            settings.mcp_url,
+            settings.mcp_auth_token,
+            timeout_seconds=settings.mcp_tool_timeout_seconds,
+        )
+
+    return factory
+
+
+def _handover(reason: str) -> AgentResult:
+    step = {"step": 0, "type": "needs_human", "reason": reason}
+    return AgentResult(
+        outcome="needs_human",
+        draft_reply=NEEDS_HUMAN_REPLY,
+        reason=reason,
+        steps=[step],
+        tokens_in=0,
+        tokens_out=0,
+        llm_calls=0,
+    )
+
+
+def _log(event: str, ticket_id: uuid.UUID, run_id: uuid.UUID, **fields: Any) -> None:
+    """Structured log line: ids, outcome and numbers only, never ticket text or tool data."""
+    payload = {"event": event, "ticket_id": str(ticket_id), "run_id": str(run_id), **fields}
+    logger.info(json.dumps(payload))
+
+
+def _log_exception(event: str, ticket_id: uuid.UUID, run_id: uuid.UUID) -> None:
+    """Background task errors: nobody else would see them. Ids and traceback only."""
+    payload = {"event": event, "ticket_id": str(ticket_id), "run_id": str(run_id)}
+    logger.exception(json.dumps(payload))
+
+
+class AgentRunner:
+    def __init__(
+        self,
+        *,
+        sessionmaker: async_sessionmaker[AsyncSession],
+        llm: LLMProvider,
+        tools_factory: ToolsFactory,
+        settings: Settings,
+        bus: RunEventBus,
+    ) -> None:
+        self._sessionmaker = sessionmaker
+        self._llm = llm
+        self._tools_factory = tools_factory
+        self._settings = settings
+        self.bus = bus
+
+    async def aclose(self) -> None:
+        await self._llm.aclose()
+
+    async def run(self, ticket_id: uuid.UUID) -> None:
+        """Run the agent on a saved ticket. Never raises: failures end as 'needs human'."""
+        run_id = uuid.uuid4()
+        started = time.perf_counter()
+        _log("agent_run_started", ticket_id, run_id)
+        try:
+            try:
+                result = await self._resolve(ticket_id, run_id)
+            except Exception:
+                # A bug, not an LLM/tool failure (those are handled in the graph). The run is
+                # still saved and the ticket goes to a human. Logged with ids only.
+                _log_exception("agent_run_crashed", ticket_id, run_id)
+                result = _handover("internal_error")
+            latency_ms = round((time.perf_counter() - started) * 1000)
+            try:
+                await self._save(ticket_id, run_id, result, latency_ms)
+            except Exception:
+                _log_exception("agent_run_save_failed", ticket_id, run_id)
+                await self.bus.publish(
+                    ticket_id, {"type": "done", "run_id": str(run_id), "outcome": "error"}
+                )
+                return
+            await self.bus.publish(
+                ticket_id,
+                {
+                    "type": "done",
+                    "run_id": str(run_id),
+                    "outcome": result.outcome,
+                    "reason": result.reason,
+                    "draft_reply": result.draft_reply,
+                },
+            )
+            _log(
+                "agent_run_finished",
+                ticket_id,
+                run_id,
+                outcome=result.outcome,
+                reason=result.reason,
+                llm_calls=result.llm_calls,
+                latency_ms=latency_ms,
+            )
+        finally:
+            await self.bus.close(ticket_id)
+
+    async def _resolve(self, ticket_id: uuid.UUID, run_id: uuid.UUID) -> AgentResult:
+        async with self._sessionmaker() as session:
+            ticket = await session.get_one(Ticket, ticket_id)
+            # customer_id comes from this record and nowhere else.
+            context = TicketContext(
+                ticket_id=ticket.id,
+                customer_id=ticket.customer_id,
+                subject=ticket.subject,
+                body=ticket.body,
+            )
+            ticket.status = TicketStatus.IN_PROGRESS
+            await session.commit()
+
+        async def emit(event: dict[str, Any]) -> None:
+            await self.bus.publish(ticket_id, event)
+
+        try:
+            async with self._tools_factory() as tools:
+                return await run_resolver(
+                    context, llm=self._llm, tools=tools, settings=self._settings, emit=emit
+                )
+        except (McpConfigError, ToolUnavailableError) as exc:
+            _log("mcp_unavailable", ticket_id, run_id, error=type(exc).__name__)
+            result = _handover("tools_unavailable")
+            for step in result.steps:
+                await emit(step)
+            return result
+
+    async def _save(
+        self, ticket_id: uuid.UUID, run_id: uuid.UUID, result: AgentResult, latency_ms: int
+    ) -> None:
+        async with self._sessionmaker() as session:
+            session.add(
+                AgentRun(
+                    id=run_id,
+                    ticket_id=ticket_id,
+                    graph_state={
+                        "outcome": result.outcome,
+                        "reason": result.reason,
+                        "draft_reply": result.draft_reply,
+                        "llm_calls": result.llm_calls,
+                    },
+                    steps=result.steps,
+                    tokens_in=result.tokens_in,
+                    tokens_out=result.tokens_out,
+                    cost_micro_usd=0,  # local Ollama; Bedrock pricing comes with that provider
+                    latency_ms=latency_ms,
+                )
+            )
+            ticket = await session.get_one(Ticket, ticket_id)
+            # A draft waits for a person to send it; a handover goes to the human queue.
+            ticket.status = (
+                TicketStatus.IN_PROGRESS if result.outcome == "replied" else TicketStatus.ESCALATED
+            )
+            await session.commit()
