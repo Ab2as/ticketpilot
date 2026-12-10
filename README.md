@@ -1,0 +1,20 @@
+# TicketPilot
+
+Multi-agent customer support system. See `docs/PLAN.md` for the design and build plan.
+
+## Local development
+
+```bash
+cp .env.example .env   # then set POSTGRES_PASSWORD and DATABASE_URL
+docker compose up --build
+curl http://localhost:8000/health
+```
+
+Backend only:
+
+```bash
+cd backend
+python3.12 -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev]"
+pytest -q
+```
