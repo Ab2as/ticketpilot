@@ -277,7 +277,8 @@ TICKET_TEMPLATES: dict[TicketCategory, tuple[tuple[str, str], ...]] = {
         ),
         (
             "Damaged item in order {order_ref}",
-            "The item in order {order_ref} arrived with a cracked case. I would like a replacement.",
+            "The item in order {order_ref} arrived with a cracked case. "
+            "I would like a replacement.",
         ),
         (
             "Package marked delivered but not received",

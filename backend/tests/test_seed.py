@@ -6,11 +6,9 @@ The database tests need a running Postgres with pgvector (docker compose up post
 import asyncio
 import uuid
 from collections.abc import Callable
-from pathlib import Path
 from typing import Any
 
 import pytest
-from alembic.config import Config
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError
@@ -19,15 +17,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from alembic import command
 from seed.data import DEMO_CUSTOMERS, build_dataset
 from seed.run import SEEDED_TABLES, seed_database
-
-BACKEND_DIR = Path(__file__).resolve().parent.parent
-
-
-def _alembic_config(database_url: str) -> Config:
-    cfg = Config(str(BACKEND_DIR / "alembic.ini"))
-    cfg.set_main_option("script_location", str(BACKEND_DIR / "alembic"))
-    cfg.attributes["database_url"] = database_url
-    return cfg
+from tests.db import alembic_config
 
 
 def _run_sync[T](database_url: str, fn: Callable[[Connection], T]) -> T:
@@ -53,18 +43,6 @@ def _snapshot(conn: Connection) -> dict[str, list[tuple[Any, ...]]]:
         table: [tuple(row) for row in conn.execute(text(f"SELECT * FROM {table} ORDER BY id"))]  # noqa: S608
         for table in SEEDED_TABLES
     }
-
-
-@pytest.fixture
-def migrated_url(empty_database_url: str) -> str:
-    command.upgrade(_alembic_config(empty_database_url), "head")
-    return empty_database_url
-
-
-@pytest.fixture
-def seeded_url(migrated_url: str) -> str:
-    asyncio.run(seed_database(migrated_url, env="test"))
-    return migrated_url
 
 
 # --- Pure generator tests (no database) ---
@@ -210,7 +188,7 @@ def test_ticket_category_may_be_null(seeded_url: str) -> None:
 
 
 def test_downgrade_0002_after_seeding_removes_unembedded_chunks(seeded_url: str) -> None:
-    command.downgrade(_alembic_config(seeded_url), "0001")
+    command.downgrade(alembic_config(seeded_url), "0001")
 
     assert _scalar(seeded_url, "SELECT count(*) FROM kb_chunks") == 0
     nullable = _scalar(

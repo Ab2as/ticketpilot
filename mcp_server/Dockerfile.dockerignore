@@ -1,0 +1,8 @@
+# Build context is the repo root: send only what the image needs (never .env or .venv).
+*
+!backend/pyproject.toml
+!backend/app
+!mcp_server/pyproject.toml
+!mcp_server/ticketpilot_mcp
+**/__pycache__
+**/*.pyc

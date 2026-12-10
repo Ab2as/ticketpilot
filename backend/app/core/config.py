@@ -1,7 +1,7 @@
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -20,6 +20,15 @@ class Settings(BaseSettings):
     llm_timeout_seconds: float = Field(default=60.0, gt=0)
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "llama3.2"
+
+    # MCP server (mcp_server/). Allowed Host headers guard the HTTP endpoint against DNS rebinding.
+    mcp_host: str = "127.0.0.1"
+    mcp_port: int = Field(default=8001, ge=1, le=65535)
+    mcp_allowed_hosts: list[str] = ["localhost:*", "127.0.0.1:*"]
+    mcp_statement_timeout_ms: int = Field(default=5000, gt=0)
+    # Bearer token for the MCP endpoint. Optional here (the API loads this too); the MCP
+    # server refuses to start without a strong one. SecretStr keeps it out of reprs and logs.
+    mcp_auth_token: SecretStr | None = None
 
 
 @lru_cache

@@ -29,5 +29,25 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
 
+  mcp-server:
+    build:
+      context: .
+      dockerfile: mcp_server/Dockerfile
+    # Only what the server needs; no env_file, so other secrets in .env stay out of it.
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-ticketpilot}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-ticketpilot}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: "8001"
+      MCP_ALLOWED_HOSTS: '["mcp-server:*", "localhost:*", "127.0.0.1:*"]'
+      # The server refuses to start if this is missing or shorter than 32 characters.
+      MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:-}
+    ports:
+      # Localhost only, as a second layer behind the bearer token.
+      - "127.0.0.1:${MCP_HOST_PORT:-8001}:8001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
 volumes:
   pgdata:

@@ -1,0 +1,59 @@
+[project]
+name = "ticketpilot-mcp"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    # Reuses the SQLAlchemy models and settings from the backend package (installed alongside).
+    "ticketpilot-backend",
+    "mcp>=2.3,<3",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3,<9",
+    "ruff>=0.8,<1",
+    "mypy>=1.13,<2",
+]
+
+[project.scripts]
+ticketpilot-mcp = "ticketpilot_mcp.server:main"
+
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["ticketpilot_mcp*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Async tests use the anyio plugin (pytestmark in each module): the MCP client's task
+# groups must be entered and exited in the same task, which pytest-asyncio fixtures break.
+# No __init__.py in tests/, so "tests" resolves to backend/tests (shared DB fixtures).
+pythonpath = ["../backend"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "N", "S", "ASYNC", "RUF"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["app", "seed", "tests", "ticketpilot_mcp"]
+
+[tool.ruff.lint.per-file-ignores]
+# S105: tests use fake tokens on purpose.
+"tests/**" = ["S101", "S105"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+mypy_path = "../backend"
+explicit_package_bases = true
+plugins = ["pydantic.mypy"]
+
+[tool.pydantic-mypy]
+init_forbid_extra = true
+init_typed = true
+warn_required_dynamic_aliases = true

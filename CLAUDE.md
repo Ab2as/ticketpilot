@@ -17,6 +17,7 @@ human approval and undo. Deployed on AWS (Free plan) with Terraform.
 
 - Start everything: `docker compose up --build`
 - Backend tests: `cd backend && pytest -q`
+- MCP server tests: `cd mcp_server && ../backend/.venv/bin/pytest -q`
 - Lint + format (Python): `ruff check . --fix && ruff format .`
 - Type check (Python): `mypy app`
 - Frontend: `cd frontend && npm run lint && npm run typecheck && npm test`
