@@ -9,12 +9,15 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.db import Base
 from app.models.common import CreatedAtMixin, UUIDPrimaryKeyMixin, enum_check, non_negative
-from app.models.enums import EvalCaseSource
+from app.models.enums import EvalCaseSource, TicketCategory
 
 
 class EvalCase(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
     __tablename__ = "eval_cases"
-    __table_args__ = (enum_check("source", EvalCaseSource),)
+    __table_args__ = (
+        enum_check("source", EvalCaseSource),
+        enum_check("expected_category", TicketCategory),
+    )
 
     ticket_text: Mapped[str] = mapped_column(Text)
     customer_fixture: Mapped[dict[str, Any]] = mapped_column(JSONB)

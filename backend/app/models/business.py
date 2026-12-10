@@ -13,12 +13,15 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.db import Base
 from app.models.common import CreatedAtMixin, UUIDPrimaryKeyMixin, enum_check, non_negative
-from app.models.enums import OrderStatus, PaymentStatus, ShipmentStatus
+from app.models.enums import CustomerPlan, OrderStatus, PaymentStatus, ShipmentStatus
 
 
 class Customer(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
     __tablename__ = "customers"
-    __table_args__ = (non_negative("lifetime_value_paise"),)
+    __table_args__ = (
+        non_negative("lifetime_value_paise"),
+        enum_check("plan", CustomerPlan),
+    )
 
     name: Mapped[str] = mapped_column(String(200))
     email: Mapped[str] = mapped_column(String(320), unique=True)

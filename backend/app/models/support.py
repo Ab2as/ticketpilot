@@ -20,7 +20,13 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.db import Base
 from app.models.common import CreatedAtMixin, UUIDPrimaryKeyMixin, enum_check, non_negative
-from app.models.enums import ActionStatus, ApprovalDecision, TicketPriority, TicketStatus
+from app.models.enums import (
+    ActionStatus,
+    ApprovalDecision,
+    TicketCategory,
+    TicketPriority,
+    TicketStatus,
+)
 
 
 class Ticket(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
@@ -28,6 +34,7 @@ class Ticket(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
     __table_args__ = (
         enum_check("status", TicketStatus),
         enum_check("priority", TicketPriority),
+        enum_check("category", TicketCategory),
         Index("ix_tickets_status_created_at", "status", "created_at"),
     )
 

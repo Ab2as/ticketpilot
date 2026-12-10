@@ -3,6 +3,21 @@
 from enum import StrEnum
 
 
+class CustomerPlan(StrEnum):
+    FREE = "free"
+    BASIC = "basic"
+    PRO = "pro"
+
+
+class TicketCategory(StrEnum):
+    BILLING_ISSUE = "billing_issue"
+    DELIVERY_ISSUE = "delivery_issue"
+    PLAN_CHANGE = "plan_change"
+    ACCOUNT_ACCESS = "account_access"
+    PRODUCT_QUESTION = "product_question"
+    ESCALATION = "escalation"
+
+
 class OrderStatus(StrEnum):
     PENDING = "pending"
     PAID = "paid"

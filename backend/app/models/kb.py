@@ -24,4 +24,5 @@ class KbChunk(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
 
     source: Mapped[str] = mapped_column(String(300))
     text: Mapped[str] = mapped_column(Text)
-    embedding: Mapped[list[float]] = mapped_column(Vector(EMBEDDING_DIMENSIONS))
+    # NULL until the embedding job has processed the chunk; retrieval must skip NULL rows.
+    embedding: Mapped[list[float] | None] = mapped_column(Vector(EMBEDDING_DIMENSIONS))

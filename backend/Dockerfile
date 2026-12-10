@@ -12,6 +12,7 @@ RUN pip install --upgrade pip && pip install .
 
 COPY alembic.ini ./
 COPY alembic ./alembic
+COPY seed ./seed
 
 RUN useradd --create-home appuser
 USER appuser
