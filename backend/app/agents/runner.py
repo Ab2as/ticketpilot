@@ -178,6 +178,7 @@ class AgentRunner:
                         "reason": result.reason,
                         "draft_reply": result.draft_reply,
                         "llm_calls": result.llm_calls,
+                        "triage": result.triage.model_dump(mode="json") if result.triage else None,
                     },
                     steps=result.steps,
                     tokens_in=result.tokens_in,
@@ -187,6 +188,10 @@ class AgentRunner:
                 )
             )
             ticket = await session.get_one(Ticket, ticket_id)
+            if result.triage is not None:
+                # Advisory labels for the queue; never used for authorization.
+                ticket.category = result.triage.category.value
+                ticket.priority = result.triage.priority.value
             # A draft waits for a person to send it; a handover goes to the human queue.
             ticket.status = (
                 TicketStatus.IN_PROGRESS if result.outcome == "replied" else TicketStatus.ESCALATED

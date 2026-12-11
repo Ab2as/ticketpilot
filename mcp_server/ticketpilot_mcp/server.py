@@ -10,8 +10,9 @@ ticket, so the agent graph must fill customer_id from the ticket, never from LLM
 import json
 import logging
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from datetime import datetime
 
 import uvicorn
 from mcp.server.mcpserver import MCPServer
@@ -24,6 +25,7 @@ from starlette.types import ASGIApp
 from app.core.config import get_settings
 from ticketpilot_mcp import repository
 from ticketpilot_mcp.auth import AuthConfigError, BearerAuthMiddleware, require_auth_token
+from ticketpilot_mcp.clock import now as clock_now
 from ticketpilot_mcp.db import create_read_only_engine
 from ticketpilot_mcp.kb_search import FullTextKbSearcher, KbSearcher
 from ticketpilot_mcp.schemas import (
@@ -71,8 +73,12 @@ def _logged(tool: str) -> Iterator[None]:
 
 
 def build_server(
-    sessionmaker: async_sessionmaker[AsyncSession], kb_searcher: KbSearcher
+    sessionmaker: async_sessionmaker[AsyncSession],
+    kb_searcher: KbSearcher,
+    *,
+    clock: Callable[[], datetime],
 ) -> MCPServer:
+    """clock gives "now" for time-window fields; main() passes the clock module's now()."""
     server: MCPServer = MCPServer(
         "ticketpilot",
         instructions="Read-only customer data and help articles for one ticket's customer.",
@@ -84,7 +90,7 @@ def build_server(
         with _logged("get_customer"):
             async with sessionmaker() as session:
                 params = GetCustomerInput(customer_id=customer_id)
-                return await repository.get_customer(session, params)
+                return await repository.get_customer(session, params, now=clock())
 
     @server.tool(annotations=READ_ONLY)
     async def get_orders(customer_id: CustomerId, limit: OrderLimit = 10) -> OrdersOut:
@@ -147,7 +153,9 @@ def main() -> None:
         raise SystemExit(str(exc)) from None
     logging.basicConfig(level=settings.log_level, format="%(message)s")
     engine = create_read_only_engine(settings.database_url, settings.mcp_statement_timeout_ms)
-    server = build_server(async_sessionmaker(engine), FullTextKbSearcher())
+    server = build_server(
+        async_sessionmaker(engine), FullTextKbSearcher(), clock=lambda: clock_now(settings)
+    )
     app = build_app(server, token, settings.mcp_allowed_hosts)
     # Uvicorn's access log has method, path and status only, never request headers.
     uvicorn.run(

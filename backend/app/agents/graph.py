@@ -1,8 +1,11 @@
-"""The resolver agent as a LangGraph graph: read ticket -> read-only tools -> draft reply.
+r"""The agent graph: triage -> read ticket -> read-only tools -> draft reply.
 
-    start -> agent -> tools -> agent -> ... -> END
+    triage -> start -> agent -> tools -> agent -> ... -> END
+       \-> END (needs human) when triage failed and fell back
 
 Safety in code, not only in the prompt:
+- triage output is advisory only (see app/agents/triage.py): it is context for the resolver,
+  never used for authorization, for customer_id or alone to allow an action;
 - only the read tools in READ_TOOLS can be called, with validated arguments;
 - customer_id comes from the ticket record and is injected into every tool call;
 - a step limit, per-call timeouts and retries with backoff; any failure ends the run
@@ -12,7 +15,6 @@ Safety in code, not only in the prompt:
 
 import asyncio
 import json
-import re
 import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any, Literal, TypedDict
@@ -21,6 +23,7 @@ from langgraph.errors import GraphRecursionError
 from langgraph.graph import END, StateGraph
 from pydantic import BaseModel, ValidationError, model_validator
 
+from app.agents.llm_calls import complete_with_retries, load_json_answer
 from app.agents.mcp_client import ToolClient, ToolResult, ToolUnavailableError
 from app.agents.prompts.resolver import (
     ACTION_CLAIM_FEEDBACK,
@@ -30,8 +33,9 @@ from app.agents.prompts.resolver import (
     tool_result_message,
 )
 from app.agents.tools import ToolArgsError, build_tool_args
+from app.agents.triage import TriageResult, run_triage
 from app.core.config import Settings
-from app.core.llm import ChatMessage, LLMError, LLMProvider
+from app.core.llm import ChatMessage, LLMProvider
 from app.safety.reply_checks import claims_action
 
 NEEDS_HUMAN_REPLY = (
@@ -45,7 +49,6 @@ MAX_TOOL_RESULT_CHARS = 6000
 
 Outcome = Literal["replied", "needs_human"]
 EmitFn = Callable[[dict[str, Any]], Awaitable[None]]
-_FENCE = re.compile(r"^\s*```[a-zA-Z]*\s*\n?(.*?)\n?\s*```\s*$", re.DOTALL)
 
 
 class TicketContext(BaseModel):
@@ -81,17 +84,22 @@ class AgentResult(BaseModel):
     tokens_in: int
     tokens_out: int
     llm_calls: int
+    # None only when the run ended before triage (e.g. a crash or the MCP server was down).
+    triage: TriageResult | None = None
 
 
 class _State(TypedDict):
     messages: list[ChatMessage]
     steps: list[dict[str, Any]]
+    # Resolver LLM calls; agent_max_steps applies to these only.
     llm_calls: int
+    triage: TriageResult | None
+    triage_llm_calls: int
     corrections: int
     tokens_in: int
     tokens_out: int
     pending: dict[str, Any] | None
-    next: Literal["agent", "tools", "end"]
+    next: Literal["start", "agent", "tools", "end"]
     outcome: Outcome | None
     draft_reply: str | None
     reason: str | None
@@ -99,9 +107,7 @@ class _State(TypedDict):
 
 def parse_decision(text: str) -> AgentDecision:
     """Parse the model's JSON answer; a surrounding markdown code fence is removed first."""
-    match = _FENCE.match(text)
-    raw = match.group(1) if match else text
-    return AgentDecision.model_validate(json.loads(raw.strip()))
+    return AgentDecision.model_validate(load_json_answer(text))
 
 
 async def _no_emit(event: dict[str, Any]) -> None:
@@ -150,11 +156,33 @@ def _build_graph(
             "next": "agent",
         }
 
+    async def triage(state: _State) -> dict[str, Any]:
+        run = await run_triage(ticket.subject, ticket.body, llm=llm, settings=settings)
+        # Advisory only: the result labels the ticket and gives the resolver context. It never
+        # picks customer_id, authorizes anything or alone decides whether an action is allowed.
+        result = run.result
+        update: dict[str, Any] = {
+            "triage": result,
+            "triage_llm_calls": run.llm_calls,
+            "tokens_in": state["tokens_in"] + run.tokens_in,
+            "tokens_out": state["tokens_out"] + run.tokens_out,
+            "next": "start",
+        }
+        merged: _State = {**state, **update}  # type: ignore[typeddict-item]
+        merged["steps"] = await record(merged, {"type": "triage", **result.model_dump(mode="json")})
+        if result.fallback:
+            # The LLM is down or confused; the resolver would only waste calls.
+            return {**update, **(await needs_human(merged, "triage_failed"))}
+        return {**update, "steps": merged["steps"]}
+
     async def start(state: _State) -> dict[str, Any]:
+        category = state["triage"].category if state["triage"] else None
         return {
             "messages": [
                 ChatMessage(role="system", content=SYSTEM_PROMPT),
-                ChatMessage(role="user", content=ticket_message(ticket.subject, ticket.body)),
+                ChatMessage(
+                    role="user", content=ticket_message(ticket.subject, ticket.body, category)
+                ),
             ]
         }
 
@@ -162,15 +190,7 @@ def _build_graph(
         if state["llm_calls"] >= settings.agent_max_steps:
             return await needs_human(state, "max_steps")
 
-        response = None
-        for attempt in range(retries + 1):
-            try:
-                async with asyncio.timeout(settings.llm_timeout_seconds):
-                    response = await llm.complete(state["messages"])
-                break
-            except (LLMError, TimeoutError):
-                if attempt < retries:
-                    await asyncio.sleep(backoff * 2**attempt)
+        response = await complete_with_retries(llm, state["messages"], settings)
         if response is None:
             return await needs_human(state, "llm_unavailable")
 
@@ -260,10 +280,12 @@ def _build_graph(
         return END if state["next"] == "end" else state["next"]
 
     graph = StateGraph(_State)
+    graph.add_node("triage", triage)
     graph.add_node("start", start)
     graph.add_node("agent", agent)
     graph.add_node("tools", call_tool)
-    graph.set_entry_point("start")
+    graph.set_entry_point("triage")
+    graph.add_conditional_edges("triage", route, ["start", END])
     graph.add_edge("start", "agent")
     graph.add_conditional_edges("agent", route, ["agent", "tools", END])
     graph.add_conditional_edges("tools", route, ["agent", END])
@@ -284,6 +306,8 @@ async def run_resolver(
         "messages": [],
         "steps": [],
         "llm_calls": 0,
+        "triage": None,
+        "triage_llm_calls": 0,
         "corrections": 0,
         "tokens_in": 0,
         "tokens_out": 0,
@@ -314,5 +338,6 @@ async def run_resolver(
         steps=final["steps"],
         tokens_in=final["tokens_in"],
         tokens_out=final["tokens_out"],
-        llm_calls=final["llm_calls"],
+        llm_calls=final["llm_calls"] + final["triage_llm_calls"],
+        triage=final["triage"],
     )

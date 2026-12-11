@@ -1,7 +1,8 @@
+from datetime import datetime
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -20,6 +21,9 @@ class Settings(BaseSettings):
     llm_timeout_seconds: float = Field(default=60.0, gt=0)
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "llama3.2"
+    # Model for the triage node. Unset means the provider's default model (the one the
+    # resolver uses), so a smaller, cheaper model can be swapped in later without code changes.
+    llm_model_triage: str | None = None
 
     # MCP server (mcp_server/). Allowed Host headers guard the HTTP endpoint against DNS rebinding.
     mcp_host: str = "127.0.0.1"
@@ -32,6 +36,17 @@ class Settings(BaseSettings):
     # Where the API's agent reaches the MCP server (in Docker: http://mcp-server:8001/mcp).
     mcp_url: str = "http://127.0.0.1:8001/mcp"
     mcp_tool_timeout_seconds: float = Field(default=10.0, gt=0)
+    # Demo clock. The seed data is fixed around 2026-12-01 (seed.data.ANCHOR), so time-window
+    # counts such as get_customer's refunds_last_30_days would drift as real time passes. Set
+    # REFERENCE_NOW to the anchor to keep the seeded demo consistent. Unset (the default) means
+    # the real clock. Read only by ticketpilot_mcp.clock.now(); never use it for anything else.
+    reference_now: datetime | None = None
+
+    @field_validator("reference_now", mode="before")
+    @classmethod
+    def _empty_reference_now_is_unset(cls, value: object) -> object:
+        # docker-compose passes "" when REFERENCE_NOW is not set in .env.
+        return None if value == "" else value
 
     # Agent limits: LLM decisions per run, retries for transient tool/LLM failures.
     agent_max_steps: int = Field(default=6, ge=1, le=20)

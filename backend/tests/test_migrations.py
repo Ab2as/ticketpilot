@@ -133,6 +133,21 @@ def test_models_match_migration(empty_database_url: str) -> None:
     assert _run_sync(empty_database_url, _diff) == []
 
 
+def _payment_columns(conn: Connection) -> dict[str, Any]:
+    return {col["name"]: col for col in inspect(conn).get_columns("payments")}
+
+
+def test_0003_adds_nullable_refunded_at_and_rolls_back(empty_database_url: str) -> None:
+    cfg = _alembic_config(empty_database_url)
+    command.upgrade(cfg, "0003")
+
+    column = _run_sync(empty_database_url, _payment_columns)["refunded_at"]
+    assert column["nullable"] is True
+
+    command.downgrade(cfg, "0002")
+    assert "refunded_at" not in _run_sync(empty_database_url, _payment_columns)
+
+
 def test_negative_order_amount_is_rejected(empty_database_url: str) -> None:
     command.upgrade(_alembic_config(empty_database_url), "head")
 

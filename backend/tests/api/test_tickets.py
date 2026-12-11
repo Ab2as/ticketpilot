@@ -16,7 +16,7 @@ from app.agents.events import RunEventBus
 from app.agents.graph import NEEDS_HUMAN_REPLY
 from app.agents.mcp_client import McpConfigError, ToolClient, ToolResult
 from app.models.support import AgentRun, Ticket
-from tests.agents.fakes import FakeLLM, FakeTools, reply_step, tool_step
+from tests.agents.fakes import FakeLLM, FakeTools, reply_step, tool_step, triage_step
 from tests.api.conftest import fake_tools_factory, make_runner
 
 DEMO_EMAIL = "demo1@example.com"
@@ -43,7 +43,9 @@ async def _load(
 async def test_post_creates_ticket_and_saves_agent_run(
     api: Any, sessionmaker: async_sessionmaker[AsyncSession]
 ) -> None:
-    llm = FakeLLM([tool_step("get_orders", limit=2), reply_step("Your order is on its way.")])
+    llm = FakeLLM(
+        [triage_step(), tool_step("get_orders", limit=2), reply_step("Your order is on its way.")]
+    )
     client = api(make_runner(sessionmaker, llm))
 
     response = await client.post("/tickets", json=NEW_TICKET)
@@ -52,23 +54,55 @@ async def test_post_creates_ticket_and_saves_agent_run(
     ticket, run = await _load(sessionmaker, response.json()["ticket_id"])
     assert ticket.status == "in_progress"
     assert [s["type"] for s in run.steps] == [
+        "triage",
         "thought",
         "tool_call",
         "tool_result",
         "thought",
         "reply",
     ]
-    assert run.steps[1]["args"]["customer_id"] == str(ticket.customer_id)
+    assert run.steps[2]["args"]["customer_id"] == str(ticket.customer_id)
     assert run.graph_state["outcome"] == "replied"
     assert run.graph_state["draft_reply"] == "Your order is on its way."
-    assert (run.tokens_in, run.tokens_out) == (20, 10)
+    assert (run.tokens_in, run.tokens_out) == (30, 15)
     assert run.latency_ms >= 0
+
+
+async def test_triage_category_and_priority_are_saved_on_ticket(
+    api: Any, sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    llm = FakeLLM([triage_step("delivery_issue", "high"), reply_step("It is on its way.")])
+    client = api(make_runner(sessionmaker, llm))
+
+    response = await client.post("/tickets", json=NEW_TICKET)
+
+    ticket, run = await _load(sessionmaker, response.json()["ticket_id"])
+    assert (ticket.category, ticket.priority) == ("delivery_issue", "high")
+    assert run.graph_state["triage"] == {
+        "category": "delivery_issue",
+        "priority": "high",
+        "needs_action": False,
+        "fallback": False,
+    }
+
+
+async def test_failed_triage_saves_escalation_and_escalates_ticket(
+    api: Any, sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    client = api(make_runner(sessionmaker, FakeLLM(["bad", "bad again"])))
+
+    response = await client.post("/tickets", json=NEW_TICKET)
+
+    ticket, run = await _load(sessionmaker, response.json()["ticket_id"])
+    assert (ticket.category, ticket.priority) == ("escalation", "medium")
+    assert ticket.status == "escalated"
+    assert run.graph_state["reason"] == "triage_failed"
 
 
 async def test_ticket_ids_are_random_uuids(
     api: Any, sessionmaker: async_sessionmaker[AsyncSession]
 ) -> None:
-    llm = FakeLLM([reply_step("One."), reply_step("Two.")])
+    llm = FakeLLM([triage_step(), reply_step("One."), triage_step(), reply_step("Two.")])
     client = api(make_runner(sessionmaker, llm))
 
     first = uuid.UUID((await client.post("/tickets", json=NEW_TICKET)).json()["ticket_id"])
@@ -124,7 +158,7 @@ async def test_mcp_not_configured_gives_needs_human_and_escalates(
 async def test_stream_replays_finished_run_from_database(
     api: Any, sessionmaker: async_sessionmaker[AsyncSession]
 ) -> None:
-    llm = FakeLLM([tool_step("get_customer"), reply_step("All good.")])
+    llm = FakeLLM([triage_step(), tool_step("get_customer"), reply_step("All good.")])
     client = api(make_runner(sessionmaker, llm))
     ticket_id = (await client.post("/tickets", json=NEW_TICKET)).json()["ticket_id"]
 
@@ -134,6 +168,7 @@ async def test_stream_replays_finished_run_from_database(
     assert response.headers["content-type"].startswith("text/event-stream")
     events = _sse_events(response.text)
     assert [e["type"] for e in events] == [
+        "triage",
         "thought",
         "tool_call",
         "tool_result",
@@ -196,7 +231,7 @@ async def test_stream_never_sends_raw_tool_data(
 ) -> None:
     data = {"email": PRIVATE_MARKER, "orders": [{"id": 1}, {"id": 2}]}
     tools = FakeTools({"get_orders": ToolResult(ok=True, data=data)})
-    llm = FakeLLM([tool_step("get_orders"), reply_step("Checked.")])
+    llm = FakeLLM([triage_step(), tool_step("get_orders"), reply_step("Checked.")])
     client = api(make_runner(sessionmaker, llm, tools_factory=fake_tools_factory(tools)))
     ticket_id = (await client.post("/tickets", json=NEW_TICKET)).json()["ticket_id"]
 
@@ -216,7 +251,7 @@ async def test_stream_never_sends_raw_tool_data(
     }
     # The full result is kept in agent_runs for reviewers.
     _, run = await _load(sessionmaker, ticket_id)
-    assert run.steps[2]["data"]["email"] == PRIVATE_MARKER
+    assert run.steps[3]["data"]["email"] == PRIVATE_MARKER
 
 
 async def test_live_stream_redacts_tool_data_and_errors(

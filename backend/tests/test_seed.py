@@ -6,6 +6,7 @@ The database tests need a running Postgres with pgvector (docker compose up post
 import asyncio
 import uuid
 from collections.abc import Callable
+from datetime import timedelta
 from typing import Any
 
 import pytest
@@ -15,7 +16,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from alembic import command
-from seed.data import DEMO_CUSTOMERS, build_dataset
+from seed.data import ANCHOR, DEMO_CUSTOMERS, build_dataset
 from seed.run import SEEDED_TABLES, seed_database
 from tests.db import alembic_config
 
@@ -74,6 +75,28 @@ def test_demo_customers_have_fixed_ids_and_emails() -> None:
     for n, demo in enumerate(DEMO_CUSTOMERS, start=1):
         assert demo.email == f"demo{n}@example.com"
         assert seeded[demo.id]["email"] == demo.email
+
+
+def test_refunded_at_is_set_only_on_refunded_payments() -> None:
+    for payment in build_dataset().payments:
+        if payment["refunded_amount_paise"] > 0:
+            assert payment["created_at"] < payment["refunded_at"] <= ANCHOR
+        else:
+            assert payment["refunded_at"] is None
+
+
+def test_many_refunds_demo_has_five_refunds_in_last_30_days() -> None:
+    data = build_dataset()
+    demo_id = next(d.id for d in DEMO_CUSTOMERS if d.key == "many_refunds")
+    order_ids = {o["id"] for o in data.orders if o["customer_id"] == demo_id}
+    refunded_at = [
+        p["refunded_at"]
+        for p in data.payments
+        if p["order_id"] in order_ids and p["refunded_amount_paise"] > 0
+    ]
+
+    assert len(refunded_at) == 5
+    assert all(ANCHOR - timedelta(days=30) <= at <= ANCHOR for at in refunded_at)
 
 
 # --- Database tests ---

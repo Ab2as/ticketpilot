@@ -4,13 +4,17 @@ Expected values come from seed.data.build_dataset(), which is what the seed wrot
 """
 
 import uuid
+from datetime import datetime, timedelta
 from typing import Any
 
 import pytest
 from mcp.client import Client
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from app.models.enums import OrderStatus, PaymentStatus, ShipmentStatus
-from seed.data import DemoCustomer, build_dataset
+from seed.data import ANCHOR, DemoCustomer, build_dataset
+from ticketpilot_mcp import repository
+from ticketpilot_mcp.schemas import GetCustomerInput
 
 DATASET = build_dataset()
 UNKNOWN_ID = "11111111-2222-4333-8444-555555555555"
@@ -88,6 +92,7 @@ async def test_get_customer_returns_profile_and_refund_history(
     assert data["refund_history"] == {
         "refunded_payments_count": 5,
         "total_refunded_paise": sum(p["refunded_amount_paise"] for p in expected_refunds),
+        "refunds_last_30_days": 5,
     }
 
 
@@ -96,7 +101,48 @@ async def test_get_customer_without_refunds_has_empty_history(
 ) -> None:
     data = await call_ok(client, "get_customer", customer_id=str(demo["pro_cancel"].id))
 
-    assert data["refund_history"] == {"refunded_payments_count": 0, "total_refunded_paise": 0}
+    assert data["refund_history"] == {
+        "refunded_payments_count": 0,
+        "total_refunded_paise": 0,
+        "refunds_last_30_days": 0,
+    }
+
+
+async def _refund_history_at(
+    engine: AsyncEngine, customer: DemoCustomer, now: datetime
+) -> dict[str, Any]:
+    async with async_sessionmaker(engine)() as session:
+        result = await repository.get_customer(
+            session, GetCustomerInput(customer_id=customer.id), now=now
+        )
+    return result.refund_history.model_dump()
+
+
+async def test_refunds_last_30_days_drops_old_refunds(
+    read_only_engine: AsyncEngine, demo: dict[str, DemoCustomer]
+) -> None:
+    later = ANCHOR + timedelta(days=60)
+
+    history = await _refund_history_at(read_only_engine, demo["many_refunds"], later)
+
+    assert history["refunds_last_30_days"] == 0
+    assert history["refunded_payments_count"] == 5  # lifetime count is unchanged
+
+
+async def test_refunds_last_30_days_includes_a_refund_exactly_30_days_old(
+    read_only_engine: AsyncEngine, demo: dict[str, DemoCustomer]
+) -> None:
+    customer = demo["many_refunds"]
+    refund_times = sorted(p["refunded_at"] for p in payments_of(customer.id) if p["refunded_at"])
+    newest = refund_times[-1]
+
+    at_edge = await _refund_history_at(read_only_engine, customer, newest + timedelta(days=30))
+    past_edge = await _refund_history_at(
+        read_only_engine, customer, newest + timedelta(days=30, seconds=1)
+    )
+
+    assert at_edge["refunds_last_30_days"] == 1
+    assert past_edge["refunds_last_30_days"] == 0
 
 
 async def test_get_customer_unknown_id_is_an_error(client: Client) -> None:

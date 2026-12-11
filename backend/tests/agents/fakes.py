@@ -20,17 +20,31 @@ def reply_step(reply: str, thought: str = "done") -> str:
     return decision(thought=thought, action="reply", reply=reply)
 
 
+def triage_step(
+    category: str = "delivery_issue",
+    priority: str = "medium",
+    needs_action: bool = False,
+    **extra: Any,
+) -> str:
+    """A triage answer. The graph's first LLM call is always triage."""
+    return json.dumps(
+        {"category": category, "priority": priority, "needs_action": needs_action, **extra}
+    )
+
+
 class FakeLLM(LLMProvider):
     """Returns scripted replies in order. An Exception in the script is raised instead."""
 
     def __init__(self, script: list[str | Exception]) -> None:
         self._script = list(script)
         self.calls: list[list[ChatMessage]] = []
+        self.models: list[str | None] = []
 
     async def complete(
         self, messages: list[ChatMessage], *, model: str | None = None, temperature: float = 0.0
     ) -> LLMResponse:
         self.calls.append(list(messages))
+        self.models.append(model)
         if not self._script:
             raise AssertionError("FakeLLM script exhausted")
         item = self._script.pop(0)

@@ -61,6 +61,7 @@ class Payment(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
     status: Mapped[str] = mapped_column(String(32))
     gateway_ref: Mapped[str] = mapped_column(String(64), index=True)
     refunded_amount_paise: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
+    refunded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class Shipment(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):

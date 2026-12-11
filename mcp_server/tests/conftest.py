@@ -10,7 +10,7 @@ from mcp.client.streamable_http import streamable_http_client
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 from starlette.types import ASGIApp
 
-from seed.data import DEMO_CUSTOMERS, DemoCustomer
+from seed.data import ANCHOR, DEMO_CUSTOMERS, DemoCustomer
 from tests.db import migrate, seed, temporary_database
 from ticketpilot_mcp.db import create_read_only_engine
 from ticketpilot_mcp.kb_search import FullTextKbSearcher
@@ -47,7 +47,9 @@ def auth_token() -> str:
 @pytest.fixture
 async def mcp_app(read_only_engine: AsyncEngine, auth_token: str) -> AsyncIterator[ASGIApp]:
     """The real HTTP app (auth, Host/Origin checks, MCP transport), served in-process."""
-    server = build_server(async_sessionmaker(read_only_engine), FullTextKbSearcher())
+    server = build_server(
+        async_sessionmaker(read_only_engine), FullTextKbSearcher(), clock=lambda: ANCHOR
+    )
     app = build_app(server, auth_token, allowed_hosts=["127.0.0.1:*"])
     async with server.session_manager.run():
         yield app

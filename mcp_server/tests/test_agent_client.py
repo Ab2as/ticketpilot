@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 from starlette.types import ASGIApp
 
 from app.agents.mcp_client import McpToolClient, ToolUnavailableError
-from seed.data import DemoCustomer
+from seed.data import ANCHOR, DemoCustomer
 from ticketpilot_mcp.kb_search import FullTextKbSearcher
 from ticketpilot_mcp.server import build_app, build_server
 
@@ -49,7 +49,9 @@ def test_compose_publishes_api_on_localhost_only() -> None:
 
 @pytest.fixture
 async def compose_app(read_only_engine: AsyncEngine, auth_token: str) -> AsyncIterator[ASGIApp]:
-    server = build_server(async_sessionmaker(read_only_engine), FullTextKbSearcher())
+    server = build_server(
+        async_sessionmaker(read_only_engine), FullTextKbSearcher(), clock=lambda: ANCHOR
+    )
     app = build_app(server, auth_token, allowed_hosts=compose_allowed_hosts())
     async with server.session_manager.run():
         yield app

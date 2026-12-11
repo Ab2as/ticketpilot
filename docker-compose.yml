@@ -51,6 +51,8 @@ services:
       MCP_ALLOWED_HOSTS: '["mcp-server:*", "localhost:*", "127.0.0.1:*"]'
       # The server refuses to start if this is missing or shorter than 32 characters.
       MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:-}
+      # Demo clock for the seeded data; empty means the real clock.
+      REFERENCE_NOW: ${REFERENCE_NOW:-}
     ports:
       # Localhost only, as a second layer behind the bearer token.
       - "127.0.0.1:${MCP_HOST_PORT:-8001}:8001"

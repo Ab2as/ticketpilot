@@ -6,6 +6,7 @@ else gets the same error as an order that does not exist, so callers cannot prob
 """
 
 import uuid
+from datetime import datetime, timedelta
 
 from mcp.server.mcpserver.exceptions import ToolError
 from sqlalchemy import func, select
@@ -31,6 +32,7 @@ from ticketpilot_mcp.schemas import (
 CUSTOMER_NOT_FOUND = "customer not found"
 ORDER_NOT_FOUND = "order not found for this customer"
 NO_SHIPMENT = "no shipment for this order yet"
+REFUND_WINDOW = timedelta(days=30)
 
 # Statuses where the money was taken; two of these on one order for the same amount look duplicated.
 _CHARGED_STATUSES = (PaymentStatus.SUCCEEDED.value, PaymentStatus.PARTIALLY_REFUNDED.value)
@@ -53,13 +55,17 @@ async def _require_own_order(
         raise ToolError(ORDER_NOT_FOUND)
 
 
-async def get_customer(session: AsyncSession, params: GetCustomerInput) -> CustomerOut:
+async def get_customer(
+    session: AsyncSession, params: GetCustomerInput, *, now: datetime
+) -> CustomerOut:
     customer = await require_customer(session, params.customer_id)
-    count, total = (
+    window_start = now - REFUND_WINDOW
+    count, total, recent = (
         await session.execute(
             select(
                 func.count(Payment.id),
                 func.coalesce(func.sum(Payment.refunded_amount_paise), 0),
+                func.count(Payment.id).filter(Payment.refunded_at >= window_start),
             )
             .join(Order, Payment.order_id == Order.id)
             .where(Order.customer_id == params.customer_id, Payment.refunded_amount_paise > 0)
@@ -74,7 +80,9 @@ async def get_customer(session: AsyncSession, params: GetCustomerInput) -> Custo
         created_at=customer.created_at,
         # SUM over BIGINT is NUMERIC in Postgres; the values are whole paise.
         refund_history=RefundHistory(
-            refunded_payments_count=count, total_refunded_paise=int(total)
+            refunded_payments_count=count,
+            total_refunded_paise=int(total),
+            refunds_last_30_days=recent,
         ),
     )
 

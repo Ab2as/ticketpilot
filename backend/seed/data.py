@@ -152,6 +152,8 @@ class SeedDataset:
 class _Builder:
     def __init__(self) -> None:
         self.rng = random.Random(SEED)  # noqa: S311  # reproducible fake data, not security
+        # Refund times use their own stream so adding them did not change any other seeded value.
+        self.refund_rng = random.Random(SEED + 1)  # noqa: S311
         self.fake = Faker("en_IN")
         self.fake.seed_instance(SEED)
         self.customers: list[Row] = []
@@ -216,6 +218,7 @@ class _Builder:
         *,
         shipment_status: ShipmentStatus | None = None,
         catalog: tuple[tuple[str, str, int], ...] = _PRODUCTS,
+        refunded_at: datetime | None = None,
     ) -> Row:
         items = self.items(catalog)
         amount = sum(item["unit_price_paise"] * item["quantity"] for item in items)
@@ -231,18 +234,24 @@ class _Builder:
             "created_at": created_at,
         }
         self.orders.append(order)
-        self._add_payment(order, status)
+        self._add_payment(order, status, refunded_at)
         if shipped_at is not None:
             self._add_shipment(order, status, shipped_at, shipment_status)
         return order
 
-    def _add_payment(self, order: Row, status: OrderStatus) -> None:
+    def _add_payment(self, order: Row, status: OrderStatus, refunded_at: datetime | None) -> None:
         if status == OrderStatus.PENDING:
             pay_status, refunded = PaymentStatus.PENDING, 0
         elif status in {OrderStatus.CANCELLED, OrderStatus.RETURNED}:
             pay_status, refunded = PaymentStatus.REFUNDED, order["amount_paise"]
         else:
             pay_status, refunded = PaymentStatus.SUCCEEDED, 0
+        created_at = order["created_at"] + timedelta(minutes=1)
+        if refunded == 0:
+            refunded_at = None
+        elif refunded_at is None:
+            days_later = timedelta(days=self.refund_rng.randint(1, 10))
+            refunded_at = min(created_at + days_later, ANCHOR)
         payment: Row = {
             "id": self.new_id(),
             "order_id": order["id"],
@@ -250,7 +259,8 @@ class _Builder:
             "status": pay_status.value,
             "gateway_ref": self.gateway_ref(),
             "refunded_amount_paise": refunded,
-            "created_at": order["created_at"] + timedelta(minutes=1),
+            "refunded_at": refunded_at,
+            "created_at": created_at,
         }
         self.payments.append(payment)
         self._payment_by_order[order["id"]] = payment
@@ -309,8 +319,15 @@ class _Builder:
         )
         self.add_order(demo["pro_cancel"], delivered, self.ago(30, 60))
         self.add_order(demo["locked_out"], delivered, self.ago(30, 60))
+        # Five returns all refunded in the 30 days before ANCHOR: the "many recent refunds" case.
         for _ in range(5):
-            self.add_order(demo["many_refunds"], OrderStatus.RETURNED, self.ago(40, 200))
+            refunded_at = ANCHOR - timedelta(days=self.refund_rng.randint(2, 25))
+            self.add_order(
+                demo["many_refunds"],
+                OrderStatus.RETURNED,
+                self.ago(30, 60),
+                refunded_at=refunded_at,
+            )
         self.add_order(
             demo["lost_package"],
             OrderStatus.SHIPPED,

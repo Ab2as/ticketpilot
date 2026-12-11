@@ -55,6 +55,8 @@ class SearchKbInput(_Input):
 class RefundHistory(BaseModel):
     refunded_payments_count: int
     total_refunded_paise: int
+    # Refunds whose refunded_at is within the 30 days before the server's clock (inclusive).
+    refunds_last_30_days: int
 
 
 class CustomerOut(BaseModel):
