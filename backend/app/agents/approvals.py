@@ -23,7 +23,7 @@ from pydantic import BaseModel
 from sqlalchemy import and_, func, or_, select, true
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.agents.mcp_client import McpConfigError, ToolResult, ToolUnavailableError
+from app.agents.mcp_client import McpConfigError, ToolResult
 from app.agents.replies import NEEDS_HUMAN_REPLY, refund_reply
 from app.agents.runner import ToolsFactory
 from app.core.config import Settings
@@ -250,7 +250,10 @@ class ApprovalService:
             except McpConfigError as exc:
                 _log_failure(tool, type(exc).__name__)
                 return ToolResult(ok=False, error="misconfigured")
-            except (ToolUnavailableError, TimeoutError) as exc:
+            except Exception as exc:
+                # Unreachable, timed out, or an error while closing the session, possibly after
+                # the tool committed. A retry replays the stored outcome, and the caller must
+                # still get to _settle.
                 _log_failure(tool, type(exc).__name__)
                 if attempt < settings.agent_max_retries:
                     await asyncio.sleep(settings.agent_retry_backoff_seconds * 2**attempt)

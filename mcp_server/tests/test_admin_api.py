@@ -4,7 +4,7 @@ import asyncio
 import logging
 import uuid
 from collections.abc import AsyncIterator, Iterator
-from contextlib import AbstractAsyncContextManager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -71,11 +71,11 @@ def writer(write_engine: AsyncEngine) -> Sessions:
 
 class Mcp:
     """Makes MCP sessions. down: unreachable. broken: every call is a tool error.
-    lose_reply: the call runs, its answer is lost."""
+    lose_reply: the call runs, its answer is lost. close_fails: closing the session raises."""
 
     def __init__(self, app: ASGIApp, token: str) -> None:
         self._app, self._token = app, token
-        self.down = self.lose_reply = self.broken = False
+        self.down = self.lose_reply = self.broken = self.close_fails = False
         self.sessions = 0
 
     def __call__(self) -> AbstractAsyncContextManager[ToolClient]:
@@ -102,7 +102,14 @@ class Mcp:
                 raise ToolUnavailableError("answer lost")
 
             client.call = call  # type: ignore[method-assign]
-        return client
+        return _close_fails(client) if self.close_fails else client
+
+
+@asynccontextmanager
+async def _close_fails(client: McpToolClient) -> AsyncIterator[ToolClient]:
+    async with client as tools:
+        yield tools
+    raise ExceptionGroup("session close", [OSError("connection reset")])
 
 
 @pytest.fixture
@@ -414,6 +421,18 @@ async def test_approve_while_mcp_is_down_can_be_resumed(
     assert [i["status"] for i in pending if i["action_id"] == str(held.action_id)] == ["approved"]
     assert resumed.status_code == 200
     assert (await _stored(owner, held)).payment.refunded_amount_paise == 500
+
+
+async def test_error_while_closing_the_session_still_settles_the_ticket(
+    admin: httpx.AsyncClient, owner: Sessions, mcp: Mcp, held: Held
+) -> None:
+    mcp.close_fails = True
+
+    response = await _post(admin, held, "approve")
+
+    stored = await _stored(owner, held)
+    assert response.status_code == 200
+    assert stored.payment.refunded_amount_paise == 500 and stored.ticket.status == "resolved"
 
 
 async def test_lost_answer_after_execution_is_reported_as_executed(

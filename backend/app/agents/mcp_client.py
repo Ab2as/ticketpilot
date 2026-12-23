@@ -84,8 +84,11 @@ class McpToolClient:
             )
             transport = streamable_http_client(self._url, http_client=http)
             self._client = await stack.enter_async_context(Client(transport))
-        except Exception as exc:
+        except BaseException as exc:
+            # Also on cancellation, which is how a caller's timeout arrives.
             await stack.aclose()
+            if not isinstance(exc, Exception):
+                raise
             raise ToolUnavailableError(f"MCP connect failed: {type(exc).__name__}") from exc
         self._stack = stack
         return self
