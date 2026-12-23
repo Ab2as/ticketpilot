@@ -7,6 +7,7 @@ import pytest
 
 from app.agents.graph import AgentResult, TicketContext, run_resolver
 from app.agents.mcp_client import ToolResult
+from app.agents.replies import refund_reply
 from app.core.config import Settings
 from tests.agents.fakes import (
     FakeLLM,
@@ -95,16 +96,27 @@ async def test_proposal_is_dry_run_then_executed_with_graph_built_key() -> None:
     assert _refund_calls(tools) == [_expected_args(dry_run=True), _expected_args(dry_run=False)]
     types = [s["type"] for s in result.steps]
     assert types.index("action_dry_run") < types.index("action_executed")
-    assert result.outcome == "replied"
+    assert result.outcome == "action_executed"
 
 
-async def test_execution_result_reaches_the_llm() -> None:
-    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, 500), REPLY])
+async def test_reply_after_a_refund_is_the_template_with_the_real_result() -> None:
+    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, 500)])
+    executed = {"ok": True, "amount_paise": 123_400, "refundable_after_paise": 100}
 
-    await _run(llm, RefundTools())
+    result = await _run(llm, RefundTools(execute=ToolResult(ok=True, data=executed)))
 
-    last_prompt = llm.calls[-1][-1].content
-    assert "issue_refund" in last_prompt and "executed" in last_prompt
+    assert result.draft_reply == refund_reply(123_400, fully_refunded=False)
+    assert result.steps[-1] == {"step": 1, "type": "reply", "text": result.draft_reply}
+    assert len(llm.calls) == 2  # triage and the proposal: the LLM does not write this reply
+
+
+async def test_unreadable_execution_result_goes_to_human() -> None:
+    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, 500)])
+
+    result = await _run(llm, RefundTools(execute=ToolResult(ok=True, data={"ok": True})))
+
+    assert result.outcome == "needs_human"
+    assert result.reason == "action_result_invalid"
 
 
 @pytest.mark.parametrize(
@@ -168,11 +180,12 @@ async def test_second_proposal_in_one_run_goes_to_human() -> None:
     llm = FakeLLM(
         [triage_step(), propose_refund_step(PAYMENT_ID, 500), propose_refund_step(PAYMENT_ID, 300)]
     )
-    tools = RefundTools()
+    # The first is refused by its dry run; an executed one would already have ended the run.
+    tools = RefundTools(dry_run=ToolResult(ok=True, data={"ok": False, "error": "too much"}))
 
     result = await _run(llm, tools)
 
-    assert len(_refund_calls(tools)) == 2  # dry run + execute of the first proposal only
+    assert len(_refund_calls(tools)) == 1  # the first proposal's dry run only
     assert result.outcome == "needs_human"
     assert result.reason == "action_limit"
 
@@ -244,7 +257,7 @@ async def test_low_risk_is_scored_recorded_then_executed() -> None:
     assert sum(points.values()) == record["risk_score"]
     [scored] = [s for s in result.steps if s["type"] == "risk_scored"]
     assert (scored["score"], scored["route"]) == (10, "auto")
-    assert result.outcome == "replied"
+    assert result.outcome == "action_executed"
 
 
 async def test_needs_approval_stops_the_run_without_executing() -> None:
@@ -369,3 +382,26 @@ async def test_llm_calling_record_risk_directly_is_refused() -> None:
 
     assert _calls_to(tools, "record_risk") == []
     assert any(s["type"] == "tool_rejected" for s in result.steps)
+
+
+@pytest.mark.parametrize("tool", ["execute_approved_refund", "undo_refund"])
+async def test_llm_calling_an_admin_tool_is_refused(tool: str) -> None:
+    step = tool_step(tool, idempotency_key=f"{RUN_ID}:0", requested_by="x")
+    tools = RefundTools()
+
+    result = await _run(FakeLLM([triage_step(), step, REPLY]), tools)
+
+    assert _calls_to(tools, tool) == []
+    [rejected] = [s for s in result.steps if s["type"] == "tool_rejected"]
+    assert rejected["tool"] == tool
+    assert "Unknown tool" not in rejected["error"]  # refused as a write tool, by name
+
+
+async def test_llm_cannot_propose_an_admin_tool() -> None:
+    bad = propose_refund_step(PAYMENT_ID, 500).replace('"issue_refund"', '"undo_refund"')
+    tools = RefundTools()
+
+    result = await _run(FakeLLM([triage_step(), bad, REPLY]), tools)
+
+    assert tools.calls == []
+    assert "invalid_output" in [s["type"] for s in result.steps]

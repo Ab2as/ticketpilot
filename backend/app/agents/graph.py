@@ -2,8 +2,8 @@ r"""The agent graph: triage -> read ticket -> read-only tools -> optional action
 
     triage -> start -> agent -> tools -> agent -> ... -> END
        \-> END (needs human) when triage failed and fell back
-                      agent -> act (dry run, risk score, then execute) -> agent
-                                \-> END (awaiting approval or handed over)
+                      agent -> act (dry run, risk score, then execute) -> END
+                                \-> agent (the dry run was refused)
 
 Safety in code, not only in the prompt:
 - triage output is advisory only (see app/agents/triage.py): it is context for the resolver,
@@ -19,8 +19,8 @@ Safety in code, not only in the prompt:
 - customer_id comes from the ticket record and is injected into every tool call;
 - a step limit, per-call timeouts and retries with backoff; any failure ends the run
   with a safe "needs human" result instead of a guess;
-- a reply that says or promises an action is rejected, even after an executed action: until
-  human approval exists, a person confirms actions to the customer.
+- an LLM reply that says or promises an action is rejected. After an executed action the run
+  ends with a fixed template built from the tool's result (app/agents/replies.py).
 """
 
 import asyncio
@@ -35,6 +35,7 @@ from pydantic import BaseModel, ValidationError, model_validator
 
 from app.agents.actions import (
     MAX_ACTIONS_PER_RUN,
+    ExecutedRefund,
     RefundProposal,
     record_risk_args,
     refund_args,
@@ -49,6 +50,7 @@ from app.agents.prompts.resolver import (
     ticket_message,
     tool_result_message,
 )
+from app.agents.replies import AWAITING_APPROVAL_REPLY, NEEDS_HUMAN_REPLY, refund_reply
 from app.agents.tools import ToolArgsError, build_tool_args
 from app.agents.triage import TriageResult, run_triage
 from app.core.config import Settings
@@ -56,20 +58,12 @@ from app.core.llm import ChatMessage, LLMProvider
 from app.safety.reply_checks import claims_action
 from app.safety.risk import RiskAssessment, assess
 
-NEEDS_HUMAN_REPLY = (
-    "Thanks for reaching out. A member of our support team will look into this and get "
-    "back to you soon."
-)
-AWAITING_APPROVAL_REPLY = (
-    "Thanks for reaching out. A member of our support team is reviewing your request and "
-    "will get back to you soon."
-)
 # Format or policy corrections the model gets per run before the run is handed to a human.
 MAX_CORRECTIONS = 1
 # Tool results are cut to this many characters before they go into the prompt.
 MAX_TOOL_RESULT_CHARS = 6000
 
-Outcome = Literal["replied", "needs_human", "awaiting_approval"]
+Outcome = Literal["replied", "needs_human", "awaiting_approval", "action_executed"]
 EmitFn = Callable[[dict[str, Any]], Awaitable[None]]
 
 
@@ -396,10 +390,18 @@ def _build_graph(
         if not _succeeded(executed):
             # The dry run passed but execution did not: something changed; a human looks.
             return {**update, **(await needs_human(state, "action_failed"))}
+        try:
+            facts = ExecutedRefund.model_validate(executed.data)
+        except ValidationError:
+            # The refund was made, but we cannot say what it was; a human replies.
+            return {**update, **(await needs_human(state, "action_result_invalid"))}
+        reply = refund_reply(facts.amount_paise, facts.refundable_after_paise == 0)
         return {
             **update,
-            "steps": state["steps"],
-            **result_for_llm(state, proposal.action, executed),
+            "steps": await record(state, {"type": "reply", "text": reply}),
+            "next": "end",
+            "outcome": "action_executed",
+            "draft_reply": reply,
         }
 
     async def call_tool(state: _State) -> dict[str, Any]:

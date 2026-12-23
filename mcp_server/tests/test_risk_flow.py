@@ -21,7 +21,7 @@ from app.models.business import Order, Payment
 from app.models.enums import ActionStatus, PaymentStatus
 from app.models.support import Action, AgentRun, Ticket
 from seed.data import ANCHOR, DEMO_CUSTOMERS
-from tests.agents.fakes import FakeLLM, propose_refund_step, reply_step, triage_step
+from tests.agents.fakes import FakeLLM, propose_refund_step, triage_step
 from tests.db import migrate, seed, temporary_database
 from ticketpilot_mcp.db import create_read_only_engine, create_write_engine
 from ticketpilot_mcp.kb_search import FullTextKbSearcher
@@ -117,7 +117,6 @@ async def _run(
         [
             triage_step(category="billing_issue", needs_action=True),
             propose_refund_step(str(payment.id), payment.amount_paise),
-            reply_step("We found the charge and a teammate will confirm the next step."),
         ]
     )
     settings = Settings(
@@ -138,7 +137,7 @@ async def _run(
 @pytest.mark.parametrize(
     ("key", "score", "status", "outcome", "refunded"),
     [
-        ("duplicate_charge", 20, ActionStatus.EXECUTED, "replied", True),  # demo1
+        ("duplicate_charge", 20, ActionStatus.EXECUTED, "action_executed", True),  # demo1
         ("many_refunds", 80, ActionStatus.BLOCKED, "needs_human", False),  # demo5
         ("high_value_refund", 45, ActionStatus.PENDING_APPROVAL, "awaiting_approval", False),
     ],

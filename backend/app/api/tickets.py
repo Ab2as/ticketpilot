@@ -92,7 +92,11 @@ def _sse(event: dict[str, Any]) -> str:
 
 
 async def _replay(run: AgentRun) -> AsyncIterator[dict[str, Any]]:
+    draft = run.graph_state.get("draft_reply")
     for step in run.steps:
+        # An undo replaces the draft; do not replay the old "we have refunded you" reply.
+        if step.get("type") == "reply" and step.get("text") != draft:
+            continue
         yield step
     yield {"type": "done", "run_id": str(run.id), **run.graph_state}
 

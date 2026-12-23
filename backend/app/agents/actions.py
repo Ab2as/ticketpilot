@@ -65,6 +65,13 @@ class _DryRunFacts(BaseModel):
     previously_refunded_paise: int = Field(ge=0)
 
 
+class ExecutedRefund(BaseModel):
+    """The parts of an executed issue_refund result that the customer reply uses."""
+
+    amount_paise: int = Field(gt=0)
+    refundable_after_paise: int = Field(ge=0)
+
+
 def risk_input(proposal: RefundProposal, customer: Any, dry_run: Any) -> RiskInput:
     """Risk inputs from the proposal and tool results the graph fetched itself.
 

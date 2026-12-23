@@ -248,6 +248,37 @@ def test_0005_adds_risk_breakdown_and_blocked_status_and_rolls_back(
     assert blocked == 0  # downgrade maps 'blocked' to 'rejected' so the old constraint holds
 
 
+def _writer_columns(conn: Connection) -> set[tuple[str, str]]:
+    """(table, column) pairs of customers and approvals the MCP writer role may read."""
+    rows = conn.execute(
+        text(
+            "SELECT table_name, column_name FROM information_schema.columns "
+            "WHERE table_name IN ('customers', 'approvals') AND has_column_privilege("
+            "'tp_mcp_writer', table_name::regclass, column_name, 'SELECT')"
+        )
+    )
+    return {(table, column) for table, column in rows}
+
+
+def test_0006_lets_the_writer_read_only_rescore_and_decision_columns(
+    empty_database_url: str,
+) -> None:
+    cfg = _alembic_config(empty_database_url)
+    command.upgrade(cfg, "0006")
+
+    assert _run_sync(empty_database_url, _writer_columns) == {
+        ("customers", "id"),
+        ("customers", "plan"),
+        ("customers", "lifetime_value_paise"),
+        ("approvals", "action_id"),
+        ("approvals", "decision"),
+        ("approvals", "edited_params"),
+    }
+
+    command.downgrade(cfg, "0005")
+    assert _run_sync(empty_database_url, _writer_columns) == set()
+
+
 def test_negative_order_amount_is_rejected(empty_database_url: str) -> None:
     command.upgrade(_alembic_config(empty_database_url), "head")
 
