@@ -25,3 +25,9 @@ This clears and reseeds the local database before every ticket:
 ```bash
 backend/.venv/bin/python scripts/try_tickets.py
 ```
+
+Check the reviewer agent against fixed good and bad answers (needs only Ollama):
+
+```bash
+backend/.venv/bin/python evals/run_reviewer.py
+```
