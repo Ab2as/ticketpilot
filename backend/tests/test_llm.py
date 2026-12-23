@@ -103,6 +103,25 @@ async def test_ollama_that_rejects_the_schema_is_asked_again_without_it() -> Non
     assert ["format" in body for body in sent] == [True, False]
 
 
+@pytest.mark.parametrize(
+    ("status", "schema", "expected"),
+    [(500, {"type": "object"}, True), (500, None, False), (503, {"type": "object"}, False)],
+)
+async def test_only_a_500_with_a_schema_points_at_the_schema(
+    status: int, schema: dict[str, Any] | None, expected: bool
+) -> None:
+    client = httpx.AsyncClient(
+        base_url="http://ollama.test",
+        transport=httpx.MockTransport(lambda _: httpx.Response(status, text="boom")),
+    )
+    provider = OllamaProvider(_settings(), client=client)
+
+    with pytest.raises(LLMError) as caught:
+        await provider.complete([ChatMessage(role="user", content="hi")], response_schema=schema)
+
+    assert caught.value.schema_may_be_cause is expected
+
+
 async def test_ollama_aclose_closes_owned_client_only() -> None:
     owned = OllamaProvider(_settings())
     await owned.aclose()

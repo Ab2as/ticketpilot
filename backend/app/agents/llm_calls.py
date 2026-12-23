@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import re
 from typing import Any
 
@@ -9,6 +10,8 @@ from pydantic import BaseModel, ValidationError
 
 from app.core.config import Settings
 from app.core.llm import ChatMessage, LLMError, LLMProvider, LLMResponse
+
+logger = logging.getLogger("ticketpilot.agent")
 
 # Longest description of what was wrong that goes into a retry message.
 MAX_PROBLEM_CHARS = 500
@@ -65,14 +68,24 @@ async def complete_with_retries(
 ) -> LLMResponse | None:
     """One LLM call with a timeout and retries with exponential backoff.
 
+    When an earlier attempt failed in a way the schema may have caused, the last one goes without
+    response_schema (so this needs at least one retry). The prompt still describes the format and
+    the caller checks the answer.
+
     Returns None when every attempt failed; the caller hands the ticket to a human.
     """
     retries = settings.agent_max_retries
+    schema_suspect = False
     for attempt in range(retries + 1):
         try:
             async with asyncio.timeout(settings.llm_timeout_seconds):
                 return await llm.complete(messages, model=model, response_schema=response_schema)
-        except (LLMError, TimeoutError):
-            if attempt < retries:
-                await asyncio.sleep(settings.agent_retry_backoff_seconds * 2**attempt)
+        except (LLMError, TimeoutError) as exc:
+            if attempt == retries:
+                break
+            schema_suspect |= isinstance(exc, LLMError) and exc.schema_may_be_cause
+            if attempt == retries - 1 and schema_suspect:
+                logger.warning(json.dumps({"event": "llm_last_attempt_without_schema"}))
+                response_schema = None
+            await asyncio.sleep(settings.agent_retry_backoff_seconds * 2**attempt)
     return None

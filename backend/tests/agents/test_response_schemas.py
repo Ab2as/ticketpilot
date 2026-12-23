@@ -11,6 +11,7 @@ from app.agents.decision import RESOLVER_SCHEMA, AgentDecision, parse_decision
 from app.agents.graph import AgentResult, TicketContext, run_resolver
 from app.agents.llm_calls import (
     MAX_PROBLEM_CHARS,
+    complete_with_retries,
     invalid_answer_feedback,
     load_json_answer,
     response_schema_for,
@@ -19,6 +20,7 @@ from app.agents.reviewer import REVIEW_SCHEMA, ReviewOutput, parse_review
 from app.agents.tools import READ_TOOLS, WRITE_TOOLS
 from app.agents.triage import TRIAGE_SCHEMA
 from app.core.config import Settings
+from app.core.llm import ChatMessage, LLMError
 from app.models.enums import TicketCategory, TicketPriority
 from tests.agents.fakes import (
     FakeLLM,
@@ -124,6 +126,63 @@ async def test_the_allowlist_still_stops_a_provider_that_ignores_the_schema() ->
 
     assert tools.calls == []
     assert "tool_rejected" in [s["type"] for s in result.steps]
+
+
+# --- a provider that keeps failing with the schema ---
+
+
+SCHEMA_ERROR = LLMError("500", schema_may_be_cause=True)
+
+
+async def _complete(script: list[str | Exception], retries: int = 2) -> tuple[FakeLLM, Any]:
+    llm = FakeLLM(script)
+    settings = Settings(
+        database_url="postgresql+asyncpg://unused/unused",
+        agent_retry_backoff_seconds=0,
+        agent_max_retries=retries,
+    )
+    messages = [ChatMessage(role="user", content="hi")]
+    return llm, await complete_with_retries(llm, messages, settings, response_schema=REVIEW_SCHEMA)
+
+
+async def test_the_last_attempt_after_errors_goes_without_the_schema() -> None:
+    # For example Ollama answering 500 because it cannot turn the schema into a grammar.
+    llm, response = await _complete([SCHEMA_ERROR, SCHEMA_ERROR, "{}"])
+
+    assert response is not None and response.text == "{}"
+    assert llm.schemas == [REVIEW_SCHEMA, REVIEW_SCHEMA, None]
+
+
+async def test_one_temporary_error_keeps_the_schema() -> None:
+    llm, _ = await _complete([SCHEMA_ERROR, "{}"])
+
+    assert llm.schemas == [REVIEW_SCHEMA, REVIEW_SCHEMA]
+
+
+async def test_timeouts_keep_the_schema() -> None:
+    # Slow is not a sign that the schema is the problem.
+    llm, _ = await _complete([TimeoutError(), TimeoutError(), "{}"])
+
+    assert llm.schemas == [REVIEW_SCHEMA] * 3
+
+
+async def test_a_timeout_in_between_does_not_hide_the_schema_error() -> None:
+    llm, _ = await _complete([SCHEMA_ERROR, TimeoutError(), "{}"])
+
+    assert llm.schemas == [REVIEW_SCHEMA, REVIEW_SCHEMA, None]
+
+
+async def test_an_outage_keeps_the_schema() -> None:
+    llm, _ = await _complete([LLMError("connection refused")] * 2 + ["{}"])
+
+    assert llm.schemas == [REVIEW_SCHEMA] * 3
+
+
+async def test_the_fallback_sends_no_extra_requests() -> None:
+    llm, response = await _complete([SCHEMA_ERROR] * 3)
+
+    assert response is None
+    assert len(llm.calls) == 3
 
 
 # --- feedback after an invalid answer ---

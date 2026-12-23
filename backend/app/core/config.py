@@ -23,7 +23,7 @@ class Settings(BaseSettings):
     llm_provider: str = "ollama"
     llm_timeout_seconds: float = Field(default=60.0, gt=0)
     ollama_base_url: str = "http://localhost:11434"
-    ollama_model: str = "llama3.2"
+    ollama_model: str = "qwen2.5:7b"
     # Model for the triage node. Unset means the provider's default model (the one the
     # resolver uses), so a smaller, cheaper model can be swapped in later without code changes.
     llm_model_triage: str | None = None

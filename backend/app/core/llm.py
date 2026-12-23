@@ -26,7 +26,14 @@ class LLMResponse(BaseModel):
 
 
 class LLMError(RuntimeError):
-    """Raised when an LLM call fails. Callers decide on retry or escalation."""
+    """Raised when an LLM call fails. Callers decide on retry or escalation.
+
+    schema_may_be_cause: the same call without response_schema might work.
+    """
+
+    def __init__(self, message: str, *, schema_may_be_cause: bool = False) -> None:
+        super().__init__(message)
+        self.schema_may_be_cause = schema_may_be_cause
 
 
 class LLMProvider(ABC):
@@ -104,7 +111,15 @@ class OllamaProvider(LLMProvider):
             response.raise_for_status()
             data = _OllamaChatResponse.model_validate(response.json())
         except (httpx.HTTPError, ValidationError, ValueError) as exc:
-            raise LLMError(f"Ollama request failed: {type(exc).__name__}") from exc
+            # Ollama answers 500 when it fails to use the schema while generating.
+            server_error = (
+                isinstance(exc, httpx.HTTPStatusError)
+                and exc.response.status_code == httpx.codes.INTERNAL_SERVER_ERROR
+            )
+            raise LLMError(
+                f"Ollama request failed: {type(exc).__name__}",
+                schema_may_be_cause=server_error and "format" in payload,
+            ) from exc
 
         return LLMResponse(
             text=data.message.content,
