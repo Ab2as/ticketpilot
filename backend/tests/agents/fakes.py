@@ -51,18 +51,28 @@ def review_step(verdict: str = "approve", feedback: str = "", **extra: Any) -> s
 
 
 class FakeLLM(LLMProvider):
-    """Returns scripted replies in order. An Exception in the script is raised instead."""
+    """Returns scripted replies in order. An Exception in the script is raised instead.
+
+    It records response_schema but does not enforce it, like a provider that cannot.
+    """
 
     def __init__(self, script: list[str | Exception]) -> None:
         self._script = list(script)
         self.calls: list[list[ChatMessage]] = []
         self.models: list[str | None] = []
+        self.schemas: list[dict[str, Any] | None] = []
 
     async def complete(
-        self, messages: list[ChatMessage], *, model: str | None = None, temperature: float = 0.0
+        self,
+        messages: list[ChatMessage],
+        *,
+        model: str | None = None,
+        temperature: float = 0.0,
+        response_schema: dict[str, Any] | None = None,
     ) -> LLMResponse:
         self.calls.append(list(messages))
         self.models.append(model)
+        self.schemas.append(response_schema)
         if not self._script:
             raise AssertionError("FakeLLM script exhausted")
         item = self._script.pop(0)

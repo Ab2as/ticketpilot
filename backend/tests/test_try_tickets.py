@@ -1,0 +1,184 @@
+"""scripts/try_tickets.py: its safety guard, reseeding and table. No Ollama, no MCP server."""
+
+import importlib.util
+import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import pytest
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
+
+from app.core.config import Settings
+from tests.agents.fakes import FakeLLM, FakeTools, reply_step, review_step, triage_step
+
+SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "try_tickets.py"
+
+
+def _load() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("try_tickets", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+try_tickets = _load()
+
+
+def _settings(url: str = "postgresql+asyncpg://u:p@localhost/db", **extra: Any) -> Settings:
+    return Settings(**({"database_url": url, "env": "local", "reference_now": None} | extra))
+
+
+@pytest.mark.parametrize("env", ["test", "demo", "prod"])
+def test_refuses_any_env_but_local(env: str) -> None:
+    with pytest.raises(SystemExit, match="ENV=local"):
+        try_tickets.require_local(_settings(env=env))
+
+
+def test_refuses_when_env_was_never_set(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Settings.env defaults to "local"; a default is not a decision to clear the database.
+    monkeypatch.delenv("ENV", raising=False)
+    settings = Settings(database_url="postgresql+asyncpg://u:p@localhost/db", _env_file=None)
+    assert settings.env == "local"
+    with pytest.raises(SystemExit, match="ENV=local"):
+        try_tickets.require_local(settings)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "postgresql+asyncpg://u:p@db.example.com/x",
+        # The driver uses ?host= instead of the host before the path.
+        "postgresql+asyncpg://u:p@localhost/x?host=db.example.com",
+    ],
+)
+def test_refuses_a_database_on_another_machine(url: str) -> None:
+    with pytest.raises(SystemExit, match="database"):
+        try_tickets.require_local(_settings(url))
+
+
+def test_accepts_a_local_setup() -> None:
+    try_tickets.require_local(_settings())
+
+
+def test_cases_are_five_wordings_of_demo1_then_the_four_others() -> None:
+    cases = try_tickets.CASES
+    assert len(cases) == 9
+    assert {c.email for c in cases[:5]} == {"demo1@example.com"}
+    assert len({c.body for c in cases[:5]}) == 5
+    assert [c.email for c in cases[5:7]] == ["demo5@example.com", "demo8@example.com"]
+
+
+ORDER, PAYMENT = "aaaaaaaa-0000-4000-8000-000000000001", "bbbbbbbb-0000-4000-8000-000000000002"
+GOT_ORDERS = {
+    "type": "tool_result", "tool": "get_orders", "ok": True, "data": {"orders": [{"id": ORDER}]},
+}  # fmt: skip
+GOT_PAYMENTS = {
+    "type": "tool_result", "tool": "get_payments", "ok": True,
+    "data": {"payments": [{"id": PAYMENT, "order_id": ORDER}]},
+}  # fmt: skip
+
+
+def _proposed(payment_id: str) -> dict[str, Any]:
+    return {"type": "review", "target": "proposal", "proposal": {"payment_id": payment_id}}
+
+
+@pytest.mark.parametrize(
+    ("steps", "expected"),
+    [
+        ([], []),
+        ([{"type": "review", "target": "reply", "reply": "Hi"}], []),
+        ([GOT_PAYMENTS, _proposed(PAYMENT)], ["yes"]),
+        ([_proposed(PAYMENT), GOT_PAYMENTS], ["no"]),
+        # A real id of the wrong thing is not the same mistake as an invented one.
+        ([GOT_ORDERS, GOT_PAYMENTS, _proposed(ORDER)], ["not as a payment"]),
+        ([_proposed(PAYMENT), GOT_PAYMENTS, _proposed(PAYMENT)], ["no", "yes"]),
+    ],
+)
+def test_payment_ids_seen(steps: list[dict[str, Any]], expected: list[str]) -> None:
+    assert try_tickets.payment_ids_seen(steps) == expected
+
+
+def test_tools_called_marks_failed_calls() -> None:
+    steps = [
+        {"type": "tool_call", "tool": "get_payments"},
+        {"type": "tool_result", "tool": "get_payments", "ok": False, "error": "x"},
+        {"type": "tool_call", "tool": "get_orders"},
+        GOT_ORDERS,
+        {"type": "tool_call", "tool": "search_kb"},
+        {"type": "tool_rejected", "tool": "issue_refund", "error": "x"},
+    ]
+    assert try_tickets.tools_called(steps) == [
+        "get_payments (failed)", "get_orders", "search_kb (failed)", "issue_refund (rejected)",
+    ]  # fmt: skip
+
+
+async def test_run_case_reseeds_and_reports_the_run(migrated_url: str) -> None:
+    @asynccontextmanager
+    async def tools() -> AsyncIterator[FakeTools]:
+        yield FakeTools()
+
+    engine = create_async_engine(migrated_url)
+    try:
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "INSERT INTO customers (id, name, email, plan, lifetime_value_paise) "
+                    "VALUES (:id, 'Left over', 'left@example.com', 'free', 0)"
+                ),
+                {"id": uuid.uuid4()},
+            )
+        llm = FakeLLM([triage_step(), reply_step("Hello."), review_step()])
+
+        row = await try_tickets.run_case(
+            try_tickets.CASES[0], settings=_settings(migrated_url), llm=llm, tools_factory=tools
+        )
+
+        async with engine.connect() as conn:
+            left = await conn.scalar(
+                text("SELECT count(*) FROM customers WHERE email = 'left@example.com'")
+            )
+    finally:
+        await engine.dispose()
+    assert left == 0, "the database is seeded again before the run"
+    assert (row.outcome, row.reason, row.risk_score) == ("replied", None, None)
+    assert (row.refunded_paise, row.llm_calls) == (0, 3)
+    assert [step["type"] for step in row.steps] == ["triage", "thought", "review", "reply"]
+
+
+def test_a_bad_save_path_is_refused_before_any_run(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit):
+        try_tickets.parse_args(["--save-steps", str(tmp_path / "missing" / "steps.json")])
+    good = tmp_path / "steps.json"
+    assert try_tickets.parse_args(["--save-steps", str(good)]).save_steps == good
+
+
+def test_table_shows_every_column() -> None:
+    steps = [
+        {"type": "tool_call", "tool": "get_payments"},
+        GOT_PAYMENTS,
+        _proposed(PAYMENT),
+    ]
+    rows = [
+        try_tickets.Row("a", "action_executed", None, 12, 179_900, 4, 8.26, steps),
+        try_tickets.Row("b", "needs_human", "invalid_output", None, 0, 3, 4.0, []),
+    ]
+
+    header, _, first, second = (
+        [c.strip() for c in line.strip("|").split("|")]
+        for line in try_tickets.format_table(rows).splitlines()
+    )
+
+    assert header == [
+        "ticket", "outcome", "reason", "tools called", "proposal", "payment_id seen",
+        "risk", "refund executed", "LLM calls", "seconds",
+    ]  # fmt: skip
+    assert first == [
+        "a", "action_executed", "-", "get_payments", "yes", "yes",
+        "12", "yes (Rs 1799.00)", "4", "8.3",
+    ]  # fmt: skip
+    assert second == ["b", "needs_human", "invalid_output", "-", "no", "-", "-", "no", "3", "4.0"]

@@ -18,3 +18,10 @@ python3.12 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 pytest -q
 ```
+
+Try the agent on demo tickets with a real model (needs Ollama, Postgres and the MCP server).
+This clears and reseeds the local database before every ticket:
+
+```bash
+backend/.venv/bin/python scripts/try_tickets.py
+```

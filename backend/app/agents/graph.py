@@ -37,7 +37,7 @@ from typing import Any, Literal, TypedDict
 
 from langgraph.errors import GraphRecursionError
 from langgraph.graph import END, StateGraph
-from pydantic import BaseModel, ValidationError, model_validator
+from pydantic import BaseModel, ValidationError
 
 from app.agents.actions import (
     MAX_ACTIONS_PER_RUN,
@@ -47,7 +47,8 @@ from app.agents.actions import (
     refund_args,
     risk_input,
 )
-from app.agents.llm_calls import complete_with_retries, load_json_answer
+from app.agents.decision import RESOLVER_SCHEMA, parse_decision
+from app.agents.llm_calls import complete_with_retries, invalid_answer_feedback
 from app.agents.mcp_client import ToolClient, ToolResult, ToolUnavailableError
 from app.agents.prompts.resolver import (
     ACTION_CLAIM_FEEDBACK,
@@ -86,25 +87,6 @@ class TicketContext(BaseModel):
     body: str
 
 
-class AgentDecision(BaseModel):
-    thought: str = ""
-    action: Literal["tool", "reply", "propose"]
-    tool: str | None = None
-    args: dict[str, Any] = {}
-    reply: str | None = None
-    proposal: RefundProposal | None = None
-
-    @model_validator(mode="after")
-    def _has_payload(self) -> "AgentDecision":
-        if self.action == "tool" and not self.tool:
-            raise ValueError("action 'tool' needs 'tool'")
-        if self.action == "propose" and self.proposal is None:
-            raise ValueError("action 'propose' needs 'proposal'")
-        if self.action == "reply" and not (self.reply and self.reply.strip()):
-            raise ValueError("action 'reply' needs a non-empty 'reply'")
-        return self
-
-
 class AgentResult(BaseModel):
     outcome: Outcome
     draft_reply: str
@@ -140,11 +122,6 @@ class _State(TypedDict):
     outcome: Outcome | None
     draft_reply: str | None
     reason: str | None
-
-
-def parse_decision(text: str) -> AgentDecision:
-    """Parse the model's JSON answer; a surrounding markdown code fence is removed first."""
-    return AgentDecision.model_validate(load_json_answer(text))
 
 
 async def _no_emit(event: dict[str, Any]) -> None:
@@ -265,7 +242,9 @@ def _build_graph(
         if state["llm_calls"] >= settings.agent_max_steps:
             return await needs_human(state, "max_steps")
 
-        response = await complete_with_retries(llm, state["messages"], settings)
+        response = await complete_with_retries(
+            llm, state["messages"], settings, response_schema=RESOLVER_SCHEMA
+        )
         if response is None:
             return await needs_human(state, "llm_unavailable")
 
@@ -279,10 +258,9 @@ def _build_graph(
 
         try:
             decision = parse_decision(response.text)
-        except (ValueError, ValidationError):
-            return await correct(
-                state, update, "invalid_output", INVALID_OUTPUT_FEEDBACK, "invalid_output"
-            )
+        except ValueError as exc:
+            feedback_text = invalid_answer_feedback(INVALID_OUTPUT_FEEDBACK, exc)
+            return await correct(state, update, "invalid_output", feedback_text, "invalid_output")
 
         steps = await record(merged, {"type": "thought", "text": decision.thought})
         update["steps"] = steps

@@ -12,7 +12,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.agents.events import RunEventBus
+from app.agents.events import Event, RunEventBus
 from app.agents.graph import NEEDS_HUMAN_REPLY
 from app.agents.mcp_client import McpConfigError, ToolClient, ToolResult
 from app.agents.replies import refund_reply
@@ -214,7 +214,14 @@ async def test_stream_replays_finished_run_from_database(
 async def test_stream_follows_a_live_run(
     api: Any, sessionmaker: async_sessionmaker[AsyncSession]
 ) -> None:
-    bus = RunEventBus()
+    subscribed = asyncio.Event()
+
+    class WatchedBus(RunEventBus):
+        def subscribe(self, ticket_id: uuid.UUID) -> AsyncIterator[Event] | None:
+            subscribed.set()
+            return super().subscribe(ticket_id)
+
+    bus = WatchedBus()
     client = api(make_runner(sessionmaker, FakeLLM([]), bus=bus))
     async with sessionmaker() as session:
         ticket_id = (await session.scalars(select(Ticket.id).limit(1))).one()
@@ -222,7 +229,7 @@ async def test_stream_follows_a_live_run(
     await bus.publish(ticket_id, {"type": "thought", "text": "a"})
 
     request = asyncio.create_task(client.get(f"/tickets/{ticket_id}/stream"))
-    await asyncio.sleep(0.05)
+    await asyncio.wait_for(subscribed.wait(), timeout=5)
     await bus.publish(ticket_id, {"type": "done", "outcome": "replied"})
     await bus.close(ticket_id)
     response = await request

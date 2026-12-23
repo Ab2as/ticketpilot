@@ -134,7 +134,7 @@ async def test_bad_json_is_retried_once_with_feedback() -> None:
     assert result.triage.fallback is False
     retry_messages = llm.calls[1]
     assert retry_messages[-2].role == "assistant" and retry_messages[-2].content == "not json"
-    assert retry_messages[-1].content == INVALID_TRIAGE_FEEDBACK
+    assert retry_messages[-1].content.startswith(INVALID_TRIAGE_FEEDBACK)
     assert result.outcome == "replied"
 
 

@@ -8,9 +8,14 @@ any of them. A reviewer that fails, or whose input does not fit the model, never
 import re
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, StringConstraints, model_validator
 
-from app.agents.llm_calls import complete_with_retries, load_json_answer
+from app.agents.llm_calls import (
+    complete_with_retries,
+    invalid_answer_feedback,
+    load_json_answer,
+    response_schema_for,
+)
 from app.agents.prompts.reviewer import INVALID_REVIEW_FEEDBACK, SYSTEM_PROMPT, review_message
 from app.core.config import Settings
 from app.core.llm import ChatMessage, LLMProvider
@@ -46,6 +51,9 @@ class ReviewOutput(BaseModel):
         if self.verdict == "revise" and not self.feedback:
             raise ValueError("verdict 'revise' needs feedback")
         return self
+
+
+REVIEW_SCHEMA = response_schema_for(ReviewOutput)
 
 
 class ReviewRun(BaseModel):
@@ -114,7 +122,11 @@ async def run_review(
             # Too long to be read in full: a person looks instead of cutting anything.
             return run.model_copy(update={"failure": "review_input_too_large"})
         response = await complete_with_retries(
-            llm, messages, settings, model=settings.llm_model_reviewer
+            llm,
+            messages,
+            settings,
+            model=settings.llm_model_reviewer,
+            response_schema=REVIEW_SCHEMA,
         )
         if response is None:
             break
@@ -123,12 +135,14 @@ async def run_review(
         run.tokens_out += response.output_tokens or 0
         try:
             output = parse_review(response.text)
-        except (ValueError, ValidationError):
+        except ValueError as exc:
             objected = objected or _REVISE.search(response.text) is not None
             messages = [
                 *messages,
                 ChatMessage(role="assistant", content=response.text),
-                ChatMessage(role="user", content=INVALID_REVIEW_FEEDBACK),
+                ChatMessage(
+                    role="user", content=invalid_answer_feedback(INVALID_REVIEW_FEEDBACK, exc)
+                ),
             ]
             continue
         if objected and output.verdict == "approve":

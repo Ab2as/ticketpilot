@@ -21,6 +21,14 @@ def test_env_accepts_the_four_environments(env: str) -> None:
     assert _settings(env=env).env == env
 
 
+def test_default_model_is_the_one_that_passed_the_comparison(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # docs/model-comparison.md: llama3.2 resolved none of the nine demo tickets.
+    monkeypatch.delenv("OLLAMA_MODEL", raising=False)
+    assert _settings().ollama_model == "qwen2.5:7b"
+
+
 def test_env_rejects_unknown_values() -> None:
     with pytest.raises(ValidationError):
         _settings(env="staging")
