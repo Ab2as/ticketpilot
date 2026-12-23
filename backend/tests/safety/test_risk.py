@@ -31,6 +31,12 @@ def _demo_input(key: str) -> RiskInput:
         plan=CustomerPlan(customer["plan"]),
         lifetime_value_paise=customer["lifetime_value_paise"],
         previously_refunded_paise=payment["refunded_amount_paise"],
+        confirmed_duplicate=sum(
+            (p["order_id"], p["amount_paise"], p["status"])
+            == (payment["order_id"], payment["amount_paise"], PaymentStatus.SUCCEEDED.value)
+            for p in payments
+        )
+        > 1,
     )
 
 
@@ -42,6 +48,7 @@ def _input(**overrides: Any) -> RiskInput:
         "plan": CustomerPlan.PRO,
         "lifetime_value_paise": 1_000_000,
         "previously_refunded_paise": 0,
+        "confirmed_duplicate": True,
     }
     return RiskInput(**(fields | overrides))
 
@@ -125,7 +132,7 @@ def test_amount_tiers(amount: int, points: int) -> None:
     ],
 )
 def test_route_boundaries(score: int, route: str) -> None:
-    assert route_action(score, 1_000, CAP)[0] == route
+    assert route_action(score, 1_000, CAP, confirmed_duplicate=True)[0] == route
 
 
 @pytest.mark.parametrize(
@@ -138,11 +145,34 @@ def test_route_boundaries(score: int, route: str) -> None:
     ],
 )
 def test_auto_refund_cap_never_runs_automatically(score: int, amount: int, route: str) -> None:
-    result_route, reasons = route_action(score, amount, CAP)
+    result_route, reasons = route_action(score, amount, CAP, confirmed_duplicate=True)
 
     assert result_route == route
     if amount > CAP and route == "approval":
         assert "above_auto_refund_cap" in reasons
+
+
+@pytest.mark.parametrize(("score", "route"), [(0, "approval"), (50, "approval"), (71, "blocked")])
+def test_only_a_confirmed_duplicate_runs_automatically(score: int, route: str) -> None:
+    result_route, reasons = route_action(score, 1_000, CAP, confirmed_duplicate=False)
+
+    assert result_route == route
+    if route == "approval":
+        assert "not_a_confirmed_duplicate" in reasons
+
+
+def test_being_a_duplicate_does_not_change_the_score() -> None:
+    yes = assess(_input(confirmed_duplicate=True), auto_cap_paise=CAP)
+    no = assess(_input(confirmed_duplicate=False), auto_cap_paise=CAP)
+
+    assert (yes.score, yes.factors) == (no.score, no.factors)
+    assert (yes.route, no.route) == ("auto", "approval")
+
+
+def test_duplicate_check_has_no_default() -> None:
+    fields = _input().model_dump(exclude={"confirmed_duplicate"})
+    with pytest.raises(ValidationError):
+        RiskInput(**fields)
 
 
 def test_input_has_no_room_for_triage_category_or_llm_confidence() -> None:

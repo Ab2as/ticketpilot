@@ -541,6 +541,7 @@ async def _automatic(owner: Sessions, writer: Sessions) -> Held:
     return held
 
 
+@pytest.mark.usefixtures("duplicate_rule_off")
 async def test_automatic_refund_can_be_undone(
     admin: httpx.AsyncClient, owner: Sessions, writer: Sessions
 ) -> None:
@@ -551,6 +552,7 @@ async def test_automatic_refund_can_be_undone(
 
 
 @pytest.mark.parametrize("cause", ["down", "changed"])
+@pytest.mark.usefixtures("duplicate_rule_off")
 async def test_failed_undo_leaves_run_and_ticket_alone(
     admin: httpx.AsyncClient, owner: Sessions, writer: Sessions, mcp: Mcp, cause: str
 ) -> None:

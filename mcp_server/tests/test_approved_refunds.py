@@ -37,7 +37,7 @@ from ticketpilot_mcp import actions
 from ticketpilot_mcp.actions import RefundResultOut, UndoRefundInput, UndoResultOut
 from ticketpilot_mcp.db import create_write_engine
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.usefixtures("duplicate_rule_off")]
 
 Sessions = async_sessionmaker[AsyncSession]
 

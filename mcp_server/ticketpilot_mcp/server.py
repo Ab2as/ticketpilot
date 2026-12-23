@@ -204,7 +204,8 @@ def build_server(
         """Store the risk score and route of a proposed action (after its dry run).
 
         approval holds it as pending_approval, blocked as blocked; only auto, with a score
-        below the approval threshold, lets issue_refund(dry_run=false) execute it.
+        below the approval threshold and for a confirmed duplicate charge, lets
+        issue_refund(dry_run=false) execute it.
         refunds_last_30_days is the count the score used; execution refuses if it grew.
         """
         with _logged("record_risk"):

@@ -295,6 +295,36 @@ async def test_needs_approval_stops_the_run_without_executing() -> None:
     assert len(llm.calls) == 3  # triage + the proposal + its review: no reply drafted after holding
 
 
+async def test_low_risk_refund_that_is_not_a_duplicate_waits_for_approval() -> None:
+    dry = ToolResult(
+        ok=True, data={"ok": True, "previously_refunded_paise": 0, "confirmed_duplicate": False}
+    )
+    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, 500), review_step()])
+    tools = RefundTools(dry_run=dry)
+
+    result = await _run(llm, tools)
+
+    assert [a["dry_run"] for a in _refund_calls(tools)] == [True]  # never executed
+    [record] = _calls_to(tools, "record_risk")
+    assert (record["risk_score"], record["route"]) == (10, "approval")
+    assert record["risk_breakdown"]["route_reasons"] == ["not_a_confirmed_duplicate"]
+    assert result.outcome == "awaiting_approval"
+
+
+@pytest.mark.parametrize("answer", [{}, {"confirmed_duplicate": None}])
+async def test_dry_run_that_does_not_say_whether_it_is_a_duplicate_goes_to_human(
+    answer: dict[str, Any],
+) -> None:
+    dry = ToolResult(ok=True, data={"ok": True, "previously_refunded_paise": 0, **answer})
+    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, 500), review_step()])
+    tools = RefundTools(dry_run=dry)
+
+    result = await _run(llm, tools)
+
+    assert [a["dry_run"] for a in _refund_calls(tools)] == [True]
+    assert (result.outcome, result.reason) == ("needs_human", "risk_inputs_unavailable")
+
+
 async def test_high_risk_is_blocked_and_handed_to_a_person() -> None:
     llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, 500), review_step()])
     tools = RefundTools(
@@ -311,7 +341,10 @@ async def test_high_risk_is_blocked_and_handed_to_a_person() -> None:
 
 
 async def test_partly_refunded_payment_is_scored_from_the_dry_run() -> None:
-    dry = ToolResult(ok=True, data={"ok": True, "previously_refunded_paise": 300})
+    dry = ToolResult(
+        ok=True,
+        data={"ok": True, "previously_refunded_paise": 300, "confirmed_duplicate": False},
+    )
     llm = FakeLLM(
         [triage_step(), propose_refund_step(PAYMENT_ID, 500), review_step(), REPLY, review_step()]
     )
