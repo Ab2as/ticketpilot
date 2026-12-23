@@ -38,7 +38,7 @@ from ticketpilot_mcp.actions import (
 )
 from ticketpilot_mcp.db import create_read_only_engine, create_write_engine
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.usefixtures("duplicate_rule_off")]
 
 Sessions = async_sessionmaker[AsyncSession]
 NO_CAP = 10**12  # most tests are about other rules; the cap tests pass CAP

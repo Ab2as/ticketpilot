@@ -108,7 +108,7 @@ async def _refundable_payment(owner: Sessions, customer_id: uuid.UUID) -> Paymen
 
 
 async def _run(
-    app: ASGIApp, auth_token: str, owner: Sessions, key: str
+    app: ASGIApp, auth_token: str, owner: Sessions, key: str, amount_paise: int | None = None
 ) -> tuple[AgentResult, Action, Payment]:
     demo = next(d for d in DEMO_CUSTOMERS if d.key == key)
     payment = await _refundable_payment(owner, demo.id)
@@ -116,7 +116,7 @@ async def _run(
     llm = FakeLLM(
         [
             triage_step(category="billing_issue", needs_action=True),
-            propose_refund_step(str(payment.id), payment.amount_paise),
+            propose_refund_step(str(payment.id), amount_paise or payment.amount_paise),
             review_step(),
         ]
     )
@@ -161,3 +161,16 @@ async def test_demo_refunds_are_scored_and_routed(
     assert action.risk_breakdown is not None
     assert sum(f["points"] for f in action.risk_breakdown["factors"]) == score
     assert (payment.refunded_amount_paise > 0) is refunded
+
+
+async def test_a_small_low_risk_refund_without_a_duplicate_charge_waits_for_a_person(
+    app: ASGIApp, auth_token: str, owner: Sessions
+) -> None:
+    # demo3 paid once. Before this rule, a wrong proposal that the reviewer let through ran.
+    result, action, payment = await _run(app, auth_token, owner, "pro_cancel", amount_paise=500)
+
+    assert result.outcome == "awaiting_approval"
+    assert action.status == ActionStatus.PENDING_APPROVAL
+    assert action.risk_breakdown is not None
+    assert action.risk_breakdown["route_reasons"] == ["not_a_confirmed_duplicate"]
+    assert payment.refunded_amount_paise == 0

@@ -7,7 +7,7 @@ RiskInput has no field for them and rejects unknown fields.
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from app.models.enums import CustomerPlan
 from app.safety import risk_config as cfg
@@ -24,6 +24,9 @@ class RiskInput(BaseModel):
     plan: CustomerPlan
     lifetime_value_paise: int = Field(ge=0)
     previously_refunded_paise: int = Field(ge=0)
+    # The whole charge is refunded and the order has another one like it that still stands,
+    # checked by the MCP server on its own payment data. Decides the route, not the score.
+    confirmed_duplicate: StrictBool
 
 
 class RiskFactor(BaseModel):
@@ -81,8 +84,11 @@ def score_action(risk: RiskInput) -> tuple[int, list[RiskFactor]]:
     return score, factors
 
 
-def route_action(score: int, amount_paise: int, auto_cap_paise: int) -> tuple[Route, list[str]]:
-    """Blocked above BLOCK_ABOVE; approval from AUTO_BELOW or above the cap; else auto."""
+def route_action(
+    score: int, amount_paise: int, auto_cap_paise: int, *, confirmed_duplicate: bool
+) -> tuple[Route, list[str]]:
+    """Blocked above BLOCK_ABOVE; approval from AUTO_BELOW, above the cap or when the refund is
+    not a confirmed duplicate charge; else auto."""
     if score > cfg.BLOCK_ABOVE:
         return "blocked", ["score_above_block_threshold"]
     reasons: list[str] = []
@@ -90,10 +96,14 @@ def route_action(score: int, amount_paise: int, auto_cap_paise: int) -> tuple[Ro
         reasons.append("score_needs_approval")
     if amount_paise > auto_cap_paise:
         reasons.append("above_auto_refund_cap")
+    if not confirmed_duplicate:
+        reasons.append("not_a_confirmed_duplicate")
     return ("approval", reasons) if reasons else ("auto", [])
 
 
 def assess(risk: RiskInput, *, auto_cap_paise: int) -> RiskAssessment:
     score, factors = score_action(risk)
-    route, reasons = route_action(score, risk.amount_paise, auto_cap_paise)
+    route, reasons = route_action(
+        score, risk.amount_paise, auto_cap_paise, confirmed_duplicate=risk.confirmed_duplicate
+    )
     return RiskAssessment(score=score, factors=factors, route=route, route_reasons=reasons)

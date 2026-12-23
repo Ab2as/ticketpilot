@@ -138,7 +138,13 @@ class RefundTools(FakeTools):
     ) -> None:
         super().__init__({"get_customer": profile or customer()})
         self._dry = dry_run or ToolResult(
-            ok=True, data={"ok": True, "status": "proposed", "previously_refunded_paise": 0}
+            ok=True,
+            data={
+                "ok": True,
+                "status": "proposed",
+                "previously_refunded_paise": 0,
+                "confirmed_duplicate": True,
+            },
         )
         self._exec = execute or ToolResult(
             ok=True,

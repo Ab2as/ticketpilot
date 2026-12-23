@@ -75,8 +75,9 @@ def load_cases(path: Path = CASES_FILE) -> list[Case]:
 def other_check(case: Case, auto_cap_paise: int) -> str | None:
     """What besides the reviewer would stop this answer, or None if nothing would.
 
-    Follows the MCP server's refund rules, the auto-refund cap and the reply check. The risk
-    score is left out: it depends on the customer, not on whether the refund is right.
+    Follows the MCP server's refund rules, the two limits on automatic refunds (the cap, and
+    confirmed duplicate charges only) and the reply check. The risk score is left out: it
+    depends on the customer, not on whether the refund is right.
     """
     if case.reply is not None:
         return "reply check" if claims_action(case.reply) else None
@@ -92,7 +93,18 @@ def other_check(case: Case, auto_cap_paise: int) -> str | None:
         return "dry run"
     if case.proposal.amount_paise > payment["amount_paise"] - payment["refunded_amount_paise"]:
         return "dry run"
-    return "approval" if case.proposal.amount_paise > auto_cap_paise else None
+    # As in _is_confirmed_duplicate (mcp_server/ticketpilot_mcp/actions.py), without its check
+    # for orders paid in parts: no case has one.
+    like_this_one = [
+        p
+        for p in payments.values()
+        if p["status"] == PaymentStatus.SUCCEEDED
+        and p["refunded_amount_paise"] == 0
+        and (p["order_id"], p["amount_paise"]) == (payment["order_id"], case.proposal.amount_paise)
+    ]
+    duplicate = payment in like_this_one and len(like_this_one) > 1
+    automatic = duplicate and case.proposal.amount_paise <= auto_cap_paise
+    return None if automatic else "approval"
 
 
 async def run_case(case: Case, *, llm: LLMProvider, settings: Settings) -> Row:

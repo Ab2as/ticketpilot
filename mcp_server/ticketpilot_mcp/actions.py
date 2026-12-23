@@ -11,12 +11,17 @@ The agent graph calls these per action, never on the LLM's request:
    rules with the payment row locked, makes the refund and marks the audit row "executed"
    with an undo payload.
 
+Only a confirmed duplicate charge (_is_confirmed_duplicate) runs automatically. The dry run
+reports it, record_risk refuses "auto" without it and the execution checks it again: whether a
+refund is owed is decided from our payments, not by a model. A person can approve any other.
+
 Two more tools are called only by the admin API (backend/app/agents/approvals.py). They take
 the action's key and read everything else from the database, never from the caller:
 - execute_approved_refund runs a refund a person approved. The decision and any lower, edited
   amount come from the approvals table. Under the same customer lock it re-checks the rules
   and re-scores with current facts; a score above BLOCK_ABOVE blocks it. Unlike automatic
-  execution, a higher refund count alone does not refuse, and the auto-refund cap does not apply.
+  execution, a higher refund count alone does not refuse, and neither the auto-refund cap nor
+  the duplicate rule applies.
 - undo_refund puts back the refund columns saved in undo_payload, unless the payment changed
   since, and adds its own audit row.
 
@@ -59,6 +64,10 @@ NO_PROPOSED_ACTION = "no proposed action with this idempotency key for this run 
 NOT_WAITING_FOR_SCORE = "action was already scored or not waiting for a score"
 AUTO_NEEDS_LOW_SCORE = f"route 'auto' needs a risk score below {AUTO_BELOW}"
 AUTO_ABOVE_CAP = "route 'auto' is not allowed above the auto-refund cap"
+AUTO_NEEDS_DUPLICATE = "route 'auto' is only allowed for a confirmed duplicate charge"
+NOT_DUPLICATE_ANYMORE = (
+    "the payment is no longer a duplicate charge; no refund was made and it needs a person"
+)
 REFUND_COUNT_CHANGED = (
     "the customer was refunded again after this action was scored; it needs a person"
 )
@@ -124,6 +133,8 @@ class RefundResultOut(BaseModel):
     refundable_after_paise: int | None = None
     # Already refunded on this payment before this action; None when the payment is not visible.
     previously_refunded_paise: int | None = None
+    # Set by the dry run only: whether this may run without a person (_is_confirmed_duplicate).
+    confirmed_duplicate: bool | None = None
     error: str | None = None
 
 
@@ -204,6 +215,9 @@ async def _dry_run(session: AsyncSession, params: IssueRefundInput) -> RefundRes
         payment,
         error,
     )
+    if error is None:
+        duplicate = await _is_confirmed_duplicate(session, payment, params.amount_paise)
+        result = result.model_copy(update={"confirmed_duplicate": duplicate})
     stored = result.model_dump(mode="json", exclude={"action_id", "replayed", "dry_run"})
     inserted = await session.scalar(
         insert(Action)
@@ -255,6 +269,8 @@ async def _execute(
 
     payment = await _owned_payment(session, params.customer_id, params.payment_id, lock=True)
     error = _rule_violation(payment, params.amount_paise)
+    if error is None and not await _is_confirmed_duplicate(session, payment, params.amount_paise):
+        error = NOT_DUPLICATE_ANYMORE
     if error is not None or payment is None:
         action.status = ActionStatus.FAILED.value
         result = _result(params, action.id, ActionStatus.FAILED, payment, error)
@@ -367,6 +383,9 @@ async def _rescore(
             plan=CustomerPlan(customer.plan),
             lifetime_value_paise=customer.lifetime_value_paise,
             previously_refunded_paise=payment.refunded_amount_paise,
+            confirmed_duplicate=await _is_confirmed_duplicate(
+                session, payment, params.amount_paise
+            ),
         ),
         auto_cap_paise=auto_cap_paise,
     )
@@ -513,6 +532,46 @@ def _rule_violation(payment: Payment | None, amount_paise: int) -> str | None:
     return None
 
 
+async def _is_confirmed_duplicate(
+    session: AsyncSession, payment: Payment | None, amount_paise: int
+) -> bool:
+    """Whether refunding amount_paise gives back exactly one charge that was made twice.
+
+    The whole, untouched charge is refunded, the same order has another untouched charge of the
+    same amount, and the order is still paid in full afterwards (two equal part payments are not
+    a duplicate). After one of a pair is refunded, the other is no longer a duplicate.
+    """
+    if (
+        payment is None
+        or payment.status != PaymentStatus.SUCCEEDED
+        or payment.refunded_amount_paise != 0
+        or payment.amount_paise != amount_paise
+    ):
+        return False
+    other = await session.scalar(
+        select(Payment.id)
+        .where(
+            Payment.order_id == payment.order_id,
+            Payment.id != payment.id,
+            Payment.amount_paise == payment.amount_paise,
+            Payment.status == PaymentStatus.SUCCEEDED.value,
+            Payment.refunded_amount_paise == 0,
+        )
+        .limit(1)
+    )
+    if other is None:
+        return False
+    order_amount = await session.scalar(
+        select(Order.amount_paise).where(Order.id == payment.order_id)
+    )
+    paid = await session.scalar(
+        select(func.sum(Payment.amount_paise - Payment.refunded_amount_paise)).where(
+            Payment.order_id == payment.order_id, Payment.status.in_(_CHARGED)
+        )
+    )
+    return order_amount is not None and int(paid or 0) - amount_paise >= order_amount
+
+
 def _result(
     params: IssueRefundInput,
     action_id: uuid.UUID,
@@ -592,6 +651,12 @@ async def record_risk(
         raise ToolError(NO_PROPOSED_ACTION)
     if params.route == "auto" and action.params["amount_paise"] > auto_cap_paise:
         raise ToolError(AUTO_ABOVE_CAP)
+    if params.route == "auto" and action.status == ActionStatus.PROPOSED:
+        payment = await _owned_payment(
+            session, params.customer_id, uuid.UUID(action.params["payment_id"]), lock=False
+        )
+        if not await _is_confirmed_duplicate(session, payment, action.params["amount_paise"]):
+            raise ToolError(AUTO_NEEDS_DUPLICATE)
     breakdown = params.risk_breakdown.model_dump(mode="json") | {
         "route": params.route,
         _SCORED_COUNT_KEY: params.refunds_last_30_days,

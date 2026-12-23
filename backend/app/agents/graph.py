@@ -20,8 +20,8 @@ Safety in code, not only in the prompt:
   graph fetched itself, never triage or LLM claims) and records the score. Only route "auto"
   executes; "approval" ends the run awaiting approval; "blocked" hands over. The idempotency
   key comes from run_id and the action index, never from the LLM. At most
-  MAX_ACTIONS_PER_RUN actions per run; refunds above agent_auto_refund_cap_paise never run
-  automatically;
+  MAX_ACTIONS_PER_RUN actions per run; refunds above agent_auto_refund_cap_paise, and refunds
+  that the MCP server does not confirm as a duplicate charge, never run automatically;
 - customer_id comes from the ticket record and is injected into every tool call;
 - a step limit, per-call timeouts and retries with backoff; any failure ends the run
   with a safe "needs human" result instead of a guess;

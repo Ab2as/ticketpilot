@@ -7,7 +7,7 @@ by the graph; a proposal that tries to set them is invalid (extra="forbid").
 import uuid
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints
 
 from app.models.enums import CustomerPlan
 from app.safety.risk import RiskAssessment, RiskInput
@@ -63,6 +63,7 @@ class _CustomerProfile(BaseModel):
 
 class _DryRunFacts(BaseModel):
     previously_refunded_paise: int = Field(ge=0)
+    confirmed_duplicate: StrictBool
 
 
 class ExecutedRefund(BaseModel):
@@ -87,6 +88,7 @@ def risk_input(proposal: RefundProposal, customer: Any, dry_run: Any) -> RiskInp
         plan=profile.plan,
         lifetime_value_paise=profile.lifetime_value_paise,
         previously_refunded_paise=facts.previously_refunded_paise,
+        confirmed_duplicate=facts.confirmed_duplicate,
     )
 
 

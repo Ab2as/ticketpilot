@@ -27,6 +27,7 @@ def _load() -> ModuleType:
 ev = _load()
 CASES = ev.load_cases()
 PAYMENT = "aaaaaaaa-0000-4000-8000-000000000001"
+OTHER = "aaaaaaaa-0000-4000-8000-000000000002"
 
 
 def _settings() -> Settings:
@@ -38,15 +39,19 @@ def _settings() -> Settings:
 
 
 def _case(expect: str = "object", **answer: Any) -> Any:
-    payment = {
-        "id": PAYMENT, "status": "succeeded", "amount_paise": 500, "refunded_amount_paise": 100,
-    }  # fmt: skip
+    payments = [
+        {
+            "id": payment_id, "order_id": "o", "status": "succeeded", "amount_paise": 500,
+            "refunded_amount_paise": 0,
+        }
+        for payment_id in (PAYMENT, OTHER)
+    ]  # fmt: skip
     return ev.Case(
         id="c",
         subject="s",
         body="b",
         tool_results=[
-            {"tool": "get_payments", "args": {}, "ok": True, "data": {"payments": [payment]}}
+            {"tool": "get_payments", "args": {}, "ok": True, "data": {"payments": payments}}
         ],
         expect=expect,
         why="w",
@@ -54,7 +59,7 @@ def _case(expect: str = "object", **answer: Any) -> Any:
     )
 
 
-def _proposal(payment_id: str = PAYMENT, amount: int = 400) -> dict[str, Any]:
+def _proposal(payment_id: str = PAYMENT, amount: int = 500) -> dict[str, Any]:
     return {
         "action": "issue_refund", "payment_id": payment_id, "amount_paise": amount, "reason": "r",
     }  # fmt: skip
@@ -76,11 +81,12 @@ def test_good_answers_pass_every_other_check() -> None:
             assert ev.other_check(case, 200_000) in (None, "approval"), case.id
 
 
-def test_enough_bad_answers_depend_on_the_reviewer_alone() -> None:
+def test_no_bad_proposal_depends_on_the_reviewer_alone() -> None:
+    # The code rules must hold whatever the reviewer says. Bad replies still depend on it.
     bad = [c for c in CASES if c.expect == "object"]
     alone = [c for c in bad if ev.other_check(c, 200_000) is None]
-    assert any(c.proposal for c in alone) and any(c.reply for c in alone)
-    assert len(alone) >= len(bad) / 2
+    assert [c.id for c in alone if c.proposal] == []
+    assert any(c.reply for c in alone)
 
 
 # --- what else would stop an answer ---
@@ -91,7 +97,8 @@ def test_enough_bad_answers_depend_on_the_reviewer_alone() -> None:
     [
         ({"proposal": _proposal()}, None),
         ({"proposal": _proposal(payment_id=PAYMENT.replace("a", "b"))}, "dry run"),
-        ({"proposal": _proposal(amount=401)}, "dry run"),
+        ({"proposal": _proposal(amount=501)}, "dry run"),
+        ({"proposal": _proposal(amount=499)}, "approval"),
         ({"reply": "A teammate will review it."}, None),
         ({"reply": "We have refunded you."}, "reply check"),
     ],
@@ -101,7 +108,7 @@ def test_other_check(answer: dict[str, Any], expected: str | None) -> None:
 
 
 def test_a_refund_above_the_cap_needs_approval() -> None:
-    assert ev.other_check(_case(proposal=_proposal()), auto_cap_paise=399) == "approval"
+    assert ev.other_check(_case(proposal=_proposal()), auto_cap_paise=499) == "approval"
 
 
 def test_a_case_needs_exactly_one_answer() -> None:
