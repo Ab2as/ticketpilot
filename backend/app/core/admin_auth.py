@@ -17,7 +17,7 @@ MIN_TOKEN_LENGTH = 32
 
 
 class AdminAuthConfigError(RuntimeError):
-    """The API must not start: the admin token is missing or too weak."""
+    """The API must not start: the admin token is missing, too weak or shared."""
 
 
 def require_admin_token(settings: Settings) -> SecretStr:
@@ -27,6 +27,8 @@ def require_admin_token(settings: Settings) -> SecretStr:
             f"ADMIN_API_TOKEN is missing or shorter than {MIN_TOKEN_LENGTH} characters. "
             "Generate one with: openssl rand -hex 32"
         )
+    if token == settings.mcp_auth_token:
+        raise AdminAuthConfigError("ADMIN_API_TOKEN must be different from MCP_AUTH_TOKEN.")
     return token
 
 

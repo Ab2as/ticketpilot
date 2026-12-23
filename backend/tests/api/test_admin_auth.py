@@ -102,6 +102,13 @@ def test_weak_token_is_a_config_error(token: str | None) -> None:
     assert not token or token not in str(exc.value)
 
 
+def test_admin_token_must_differ_from_the_mcp_token() -> None:
+    settings = _settings(TOKEN).model_copy(update={"mcp_auth_token": SecretStr(TOKEN)})
+
+    with pytest.raises(AdminAuthConfigError, match="MCP_AUTH_TOKEN"):
+        require_admin_token(settings)
+
+
 async def test_api_does_not_start_without_a_token(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DATABASE_URL", "postgresql+asyncpg://unused/unused")
     monkeypatch.setenv("ADMIN_API_TOKEN", "short")

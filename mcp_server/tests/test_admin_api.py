@@ -1,10 +1,12 @@
 """The admin API against the real MCP server: approve, reject, edit and undo a held refund."""
 
 import asyncio
+import logging
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -30,7 +32,7 @@ from test_refunds import (
 )
 
 from app.agents.approvals import ApprovalService
-from app.agents.mcp_client import McpToolClient, ToolClient, ToolUnavailableError
+from app.agents.mcp_client import McpToolClient, ToolClient, ToolResult, ToolUnavailableError
 from app.agents.replies import NEEDS_HUMAN_REPLY, refund_reply
 from app.api.admin_actions import get_approval_service
 from app.core.config import Settings
@@ -68,11 +70,12 @@ def writer(write_engine: AsyncEngine) -> Sessions:
 
 
 class Mcp:
-    """Makes MCP sessions. down: unreachable. lose_reply: the call runs, its answer is lost."""
+    """Makes MCP sessions. down: unreachable. broken: every call is a tool error.
+    lose_reply: the call runs, its answer is lost."""
 
     def __init__(self, app: ASGIApp, token: str) -> None:
         self._app, self._token = app, token
-        self.down = self.lose_reply = False
+        self.down = self.lose_reply = self.broken = False
         self.sessions = 0
 
     def __call__(self) -> AbstractAsyncContextManager[ToolClient]:
@@ -85,6 +88,12 @@ class Mcp:
             timeout_seconds=10,
             transport=httpx2.ASGITransport(app=self._app),
         )
+        if self.broken:
+
+            async def fail(name: str, args: dict[str, Any]) -> ToolResult:
+                return ToolResult(ok=False, error="secret detail")
+
+            client.call = fail  # type: ignore[method-assign]
         if self.lose_reply:
             real = client.call
 
@@ -494,6 +503,127 @@ async def test_undo_while_mcp_is_down_is_503(
 
     assert (await _post(admin, held, "undo")).status_code == 503
     assert (await _stored(owner, held)).action.status == "executed"
+
+
+async def _automatic(owner: Sessions, writer: Sessions) -> Held:
+    """A refund that ran on its own, but whose run ended without knowing it did."""
+    held = await _held(owner, writer, route="auto", score=10)
+    assert (await _refund(writer, _params(held.case, dry_run=False))).ok
+    async with owner() as session:
+        await session.execute(
+            update(AgentRun)
+            .where(AgentRun.id == held.case.run_id)
+            .values(graph_state={"outcome": "needs_human", "reason": "tool_unavailable"})
+        )
+        await session.execute(
+            update(Ticket).where(Ticket.id == held.ticket_id).values(status="escalated")
+        )
+        await session.commit()
+    return held
+
+
+async def test_automatic_refund_can_be_undone(
+    admin: httpx.AsyncClient, owner: Sessions, writer: Sessions
+) -> None:
+    held = await _automatic(owner, writer)
+
+    assert (await _post(admin, held, "undo")).status_code == 200
+    assert (await _stored(owner, held)).payment.refunded_amount_paise == 0
+
+
+@pytest.mark.parametrize("cause", ["down", "changed"])
+async def test_failed_undo_leaves_run_and_ticket_alone(
+    admin: httpx.AsyncClient, owner: Sessions, writer: Sessions, mcp: Mcp, cause: str
+) -> None:
+    held = await _automatic(owner, writer)
+    if cause == "down":
+        mcp.down = True
+    else:
+        async with owner() as session:
+            await session.execute(
+                update(Payment)
+                .where(Payment.id == held.case.payment_id)
+                .values(refunded_amount_paise=501)
+            )
+            await session.commit()
+
+    response = await _post(admin, held, "undo")
+
+    stored = await _stored(owner, held)
+    assert response.status_code == (503 if cause == "down" else 409)
+    assert stored.ticket.status == "escalated" and stored.ticket.resolved_at is None
+    assert stored.run.graph_state == {"outcome": "needs_human", "reason": "tool_unavailable"}
+
+
+# --- recovery --------------------------------------------------------------------------------
+
+
+async def _listed(admin: httpx.AsyncClient, held: Held) -> list[str]:
+    items = (await admin.get("/admin/actions/pending", params={"limit": 100})).json()["items"]
+    return [i["status"] for i in items if i["action_id"] == str(held.action_id)]
+
+
+async def test_run_that_was_never_saved_can_still_be_decided(
+    admin: httpx.AsyncClient, owner: Sessions, held: Held
+) -> None:
+    """The API died during the run: after a while the action must not be stuck."""
+    async with owner() as session:
+        await session.execute(
+            update(AgentRun)
+            .where(AgentRun.id == held.case.run_id)
+            .values(
+                graph_state={"outcome": None}, created_at=datetime.now(UTC) - timedelta(hours=2)
+            )
+        )
+        await session.commit()
+
+    assert await _listed(admin, held) == ["pending_approval"]
+    assert (await _post(admin, held, "approve")).status_code == 200
+    assert (await _stored(owner, held)).ticket.status == "resolved"
+
+
+@pytest.mark.parametrize("verb", ["approve", "undo"])
+async def test_change_whose_ticket_was_not_updated_is_listed_and_repairable(
+    admin: httpx.AsyncClient, owner: Sessions, held: Held, verb: str
+) -> None:
+    """The API died after the MCP server committed, before the ticket was updated."""
+    await _post(admin, held, "approve")
+    if verb == "undo":
+        await _post(admin, held, "undo")
+    assert await _listed(admin, held) == []
+    async with owner() as session:
+        await session.execute(
+            update(AgentRun)
+            .where(AgentRun.id == held.case.run_id)
+            .values(graph_state={"outcome": "awaiting_approval", "reason": "risk_needs_approval"})
+        )
+        await session.execute(
+            update(Ticket).where(Ticket.id == held.ticket_id).values(status="awaiting_approval")
+        )
+        await session.commit()
+
+    assert await _listed(admin, held) == ["executed" if verb == "approve" else "undone"]
+    assert (await _post(admin, held, verb)).status_code == 200
+
+    assert await _listed(admin, held) == []
+    stored = await _stored(owner, held)
+    assert stored.ticket.status == ("resolved" if verb == "approve" else "escalated")
+    assert stored.payment.refunded_amount_paise == (500 if verb == "approve" else 0)
+
+
+async def test_tool_error_is_logged_and_is_not_called_temporary(
+    admin: httpx.AsyncClient, owner: Sessions, mcp: Mcp, held: Held, caplog: Any
+) -> None:
+    mcp.broken = True
+
+    with caplog.at_level(logging.ERROR, logger="ticketpilot.approvals"):
+        response = await _post(admin, held, "approve")
+
+    assert response.status_code == 502
+    assert "admin_tool_failed" in caplog.text and "tool_error" in caplog.text
+    assert "secret detail" not in caplog.text + response.text
+    mcp.broken = False
+    assert (await _post(admin, held, "approve")).status_code == 200
 
 
 # --- input -----------------------------------------------------------------------------------

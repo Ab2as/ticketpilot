@@ -18,6 +18,7 @@ from app.agents.approvals import (
     ActionOutcome,
     ApprovalService,
     DecisionConflictError,
+    ExecutionFailedError,
     ExecutionUnavailableError,
     InvalidEditError,
     PendingAction,
@@ -100,16 +101,23 @@ def _http_errors() -> Iterator[None]:
             status.HTTP_503_SERVICE_UNAVAILABLE,
             "The action could not be completed now. Send the same request again.",
         ) from None
+    except ExecutionFailedError:
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY,
+            "The action failed inside the MCP server. Check the logs; once the cause is fixed, "
+            "sending the same request again is safe.",
+        ) from None
 
 
 @router.get("/pending")
 async def list_pending(
     service: ServiceDep, limit: Annotated[int, Query(ge=1, le=100)] = 50
 ) -> PendingOut:
-    """Refunds waiting for a decision, oldest first.
+    """Refunds that need a person, oldest first.
 
-    Status "approved" marks one that was approved but not executed (the MCP server was
-    unreachable): approve it again with the same amount to finish it.
+    Status pending_approval waits for a decision. Any other status is a step that was cut off
+    and is finished by sending the same request again: undo for "undone", else approve with
+    the same amount. Neither repeats a refund or an undo that was already made.
     """
     return PendingOut(items=await service.pending(limit))
 
@@ -121,7 +129,7 @@ async def approve_action(
     """Approve a refund, or a lower amount of it, and execute it once.
 
     The refund rules and the risk score are checked again on current data. 409 when that
-    refuses it or when it was already decided differently; 503 when it is safe to retry.
+    refuses it or when it was already decided differently; 503 to retry; 502 to check the logs.
     """
     with _http_errors():
         return await service.approve(

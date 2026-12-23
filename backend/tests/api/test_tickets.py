@@ -385,3 +385,25 @@ async def test_failed_save_log_has_no_run_data(
     assert "agent_run_save_failed" in caplog.text
     assert NEEDS_HUMAN_REPLY not in caplog.text
     assert "needs_human" not in caplog.text
+
+
+async def test_replay_leaves_out_a_reply_that_was_replaced(
+    api: Any, sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    """After an undo the saved run must not still tell the customer they were refunded."""
+    tools = RefundTools()
+    llm = FakeLLM([triage_step(), propose_refund_step(str(uuid.uuid4()), 500)])
+    client = api(make_runner(sessionmaker, llm, tools_factory=fake_tools_factory(tools)))
+    ticket_id = (await client.post("/tickets", json=NEW_TICKET)).json()["ticket_id"]
+    before = await client.get(f"/tickets/{ticket_id}/stream")
+    _, run = await _load(sessionmaker, ticket_id)
+    async with sessionmaker() as session:
+        saved = await session.get_one(AgentRun, run.id)
+        saved.graph_state = {**saved.graph_state, "draft_reply": NEEDS_HUMAN_REPLY}
+        await session.commit()
+
+    after = await client.get(f"/tickets/{ticket_id}/stream")
+
+    assert "We have refunded" in json.dumps(_sse_events(before.text), ensure_ascii=False)
+    assert "We have refunded" not in json.dumps(_sse_events(after.text), ensure_ascii=False)
+    assert _sse_events(after.text)[-1]["draft_reply"] == NEEDS_HUMAN_REPLY

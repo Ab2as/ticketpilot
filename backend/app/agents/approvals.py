@@ -16,11 +16,11 @@ import asyncio
 import json
 import logging
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import and_, func, or_, select, true
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agents.mcp_client import McpConfigError, ToolResult, ToolUnavailableError
@@ -35,6 +35,11 @@ from app.safety.risk_config import BLOCK_ABOVE
 logger = logging.getLogger("ticketpilot.approvals")
 
 REFUND_TOOL = "issue_refund"
+
+# A run without an outcome is still going, or its process died before saving it. After this
+# long it is dead (well beyond the default step limit times LLM timeout and retries), so a person
+# may decide.
+STALE_RUN_AFTER = timedelta(hours=1)
 
 # How a decided action ends the run: graph_state outcome and reason.
 _ENDINGS: dict[ActionStatus, tuple[str, str]] = {
@@ -59,7 +64,11 @@ class InvalidEditError(Exception):
 
 
 class ExecutionUnavailableError(Exception):
-    """The MCP server did not finish the call; sending the same request again is safe."""
+    """The MCP server could not be reached; sending the same request again is safe."""
+
+
+class ExecutionFailedError(Exception):
+    """The tool raised an error or is misconfigured: someone must look at the logs."""
 
 
 class PendingAction(BaseModel):
@@ -67,7 +76,7 @@ class PendingAction(BaseModel):
     ticket_id: uuid.UUID
     run_id: uuid.UUID
     tool: str
-    # "approved" means decided but not executed yet: approve again with the same amount.
+    # Other than pending_approval: a step was cut off. See list_pending for how to finish it.
     status: ActionStatus
     params: dict[str, Any]
     edited_params: dict[str, Any] | None
@@ -101,15 +110,40 @@ class ApprovalService:
         self._settings = settings
 
     async def pending(self, limit: int) -> list[PendingAction]:
-        """Refunds waiting for a decision, or decided but not executed yet, oldest first."""
+        """Refunds that need a person, oldest first: to decide, or to finish a cut-off step.
+
+        Cut off means approved but not executed, or changed by the MCP server while the run
+        and ticket do not show it yet (see _apply_ending).
+        """
+        reason = func.coalesce(AgentRun.graph_state["reason"].astext, "")
+        unsettled = [
+            and_(
+                Action.status == status,
+                reason != _ENDINGS[status][1],
+                # Without an approval the refund was automatic; the runner settles those.
+                Approval.id.is_not(None) if status != ActionStatus.UNDONE else true(),
+            )
+            for status in (
+                ActionStatus.EXECUTED,
+                ActionStatus.FAILED,
+                ActionStatus.BLOCKED,
+                ActionStatus.UNDONE,
+            )
+        ]
         stmt = (
             select(Action, AgentRun.ticket_id, Approval.edited_params)
             .join(AgentRun, Action.run_id == AgentRun.id)
             .outerjoin(Approval, Approval.action_id == Action.id)
             .where(
                 Action.tool == REFUND_TOOL,
-                Action.status.in_([ActionStatus.PENDING_APPROVAL, ActionStatus.APPROVED]),
-                AgentRun.graph_state["outcome"].astext.is_not(None),
+                or_(
+                    Action.status.in_([ActionStatus.PENDING_APPROVAL, ActionStatus.APPROVED]),
+                    *unsettled,
+                ),
+                or_(
+                    AgentRun.graph_state["outcome"].astext.is_not(None),
+                    AgentRun.created_at < datetime.now(UTC) - STALE_RUN_AFTER,
+                ),
             )
             .order_by(Action.created_at, Action.id)
             .limit(limit)
@@ -158,7 +192,7 @@ class ApprovalService:
             result = await self._call("execute_approved_refund", {"idempotency_key": key})
         outcome = await self._settle(action_id)
         if outcome.status == ActionStatus.APPROVED:
-            raise ExecutionUnavailableError
+            raise _unfinished(result)
         if outcome.status != ActionStatus.EXECUTED:
             raise DecisionConflictError(
                 f"No refund was made, the action is {outcome.status.value}"
@@ -191,16 +225,17 @@ class ApprovalService:
         if execute:
             args = {"idempotency_key": key, "requested_by": reviewer}
             result = await self._call("undo_refund", args)
-        outcome = await self._settle(action_id)
+        outcome = await self._settle(action_id, only=ActionStatus.UNDONE)
         if outcome.status != ActionStatus.UNDONE:
             refusal = _refusal(result)
-            if not refusal:
-                raise ExecutionUnavailableError
-            raise DecisionConflictError(refusal)
+            raise DecisionConflictError(refusal) if refusal else _unfinished(result)
         return outcome
 
     async def _call(self, tool: str, args: dict[str, Any]) -> ToolResult | None:
-        """The tool's answer, or None when it stayed unreachable. Safe to retry: same key."""
+        """The tool's answer, or None when it stayed unreachable. Safe to retry: same key.
+
+        Failures are logged by type only: an error text can carry database values.
+        """
         settings = self._settings
         for attempt in range(settings.agent_max_retries + 1):
             try:
@@ -208,18 +243,31 @@ class ApprovalService:
                     asyncio.timeout(settings.mcp_tool_timeout_seconds),
                     self._tools_factory() as tools,
                 ):
-                    return await tools.call(tool, args)
-            except McpConfigError:
-                return None
-            except (ToolUnavailableError, TimeoutError):
+                    result = await tools.call(tool, args)
+                if not result.ok:
+                    _log_failure(tool, "tool_error")
+                return result
+            except McpConfigError as exc:
+                _log_failure(tool, type(exc).__name__)
+                return ToolResult(ok=False, error="misconfigured")
+            except (ToolUnavailableError, TimeoutError) as exc:
+                _log_failure(tool, type(exc).__name__)
                 if attempt < settings.agent_max_retries:
                     await asyncio.sleep(settings.agent_retry_backoff_seconds * 2**attempt)
         return None
 
-    async def _settle(self, action_id: uuid.UUID) -> ActionOutcome:
-        """Read what really happened to the action and bring its run and ticket in line."""
+    async def _settle(
+        self, action_id: uuid.UUID, *, only: ActionStatus | None = None
+    ) -> ActionOutcome:
+        """Read what really happened to the action and bring its run and ticket in line.
+
+        only: leave them alone unless the action now has this status. An undo that did not
+        happen must not touch the ticket of a refund that ran automatically.
+        """
         async with self._sessionmaker() as session:
             action, run = await _lock(session, action_id)
+            if only is not None and action.status != only:
+                return _outcome(action, run)
             outcome = await _apply_ending(session, action, run)
             await session.commit()
             _log("action_settled", action, run.ticket_id, status=action.status)
@@ -234,7 +282,8 @@ async def _lock(session: AsyncSession, action_id: uuid.UUID) -> tuple[Action, Ag
     if action is None:
         raise ActionNotFoundError
     run = await session.get_one(AgentRun, action.run_id)
-    if run.graph_state.get("outcome") is None:
+    stale = run.created_at < datetime.now(UTC) - STALE_RUN_AFTER
+    if run.graph_state.get("outcome") is None and not stale:
         # The runner still has to save the run and would overwrite the ticket's status.
         raise DecisionConflictError("The agent run has not finished yet")
     return action, run
@@ -278,12 +327,11 @@ async def _apply_ending(session: AsyncSession, action: Action, run: AgentRun) ->
     """Set the run's outcome and reply and the ticket's status, once per action status."""
     status = ActionStatus(action.status)
     undo = action.undo_payload or {}
-    amount = undo.get("amount_paise", action.params["amount_paise"])
-    reply = run.graph_state.get("draft_reply") or NEEDS_HUMAN_REPLY
     ending = _ENDINGS.get(status)
     if ending is not None and run.graph_state.get("reason") != ending[1]:
         reply = NEEDS_HUMAN_REPLY
         if status == ActionStatus.EXECUTED:
+            amount = undo["amount_paise"]
             payment = await session.get_one(Payment, uuid.UUID(undo["payment_id"]))
             refunded = undo["previous_refunded_amount_paise"] + amount
             reply = refund_reply(amount, fully_refunded=refunded == payment.amount_paise)
@@ -297,16 +345,25 @@ async def _apply_ending(session: AsyncSession, action: Action, run: AgentRun) ->
         resolved = status == ActionStatus.EXECUTED
         ticket.status = (TicketStatus.RESOLVED if resolved else TicketStatus.ESCALATED).value
         ticket.resolved_at = datetime.now(UTC) if resolved else None
+    return _outcome(action, run)
+
+
+def _outcome(action: Action, run: AgentRun) -> ActionOutcome:
     return ActionOutcome(
         action_id=action.id,
         ticket_id=run.ticket_id,
-        status=status,
-        amount_paise=amount,
+        status=ActionStatus(action.status),
+        amount_paise=(action.undo_payload or action.params)["amount_paise"],
         risk_score=action.risk_score,
         executed_at=action.executed_at,
         undone_at=action.undone_at,
-        customer_reply=reply,
+        customer_reply=run.graph_state.get("draft_reply") or NEEDS_HUMAN_REPLY,
     )
+
+
+def _unfinished(result: ToolResult | None) -> Exception:
+    """Nothing happened: unreachable (no result) is worth a retry, a tool error is not."""
+    return ExecutionUnavailableError() if result is None else ExecutionFailedError()
 
 
 def _refusal(result: ToolResult | None, prefix: str = "") -> str:
@@ -314,6 +371,10 @@ def _refusal(result: ToolResult | None, prefix: str = "") -> str:
     data = result.data if result is not None and result.ok else None
     error = data.get("error") if isinstance(data, dict) else None
     return f"{prefix}{error}" if error else ""
+
+
+def _log_failure(tool: str, error: str) -> None:
+    logger.error(json.dumps({"event": "admin_tool_failed", "tool": tool, "error": error}))
 
 
 def _log(event: str, action: Action, ticket_id: uuid.UUID, **fields: str) -> None:
