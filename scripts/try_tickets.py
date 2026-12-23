@@ -1,7 +1,10 @@
 """Run a fixed set of demo tickets through the real agent and print what happened.
 
     docker compose up -d postgres mcp-server     # and Ollama, with OLLAMA_MODEL pulled
-    backend/.venv/bin/python scripts/try_tickets.py
+    backend/.venv/bin/python scripts/try_tickets.py [--save-steps steps.json]
+
+To try another model for triage, resolver and reviewer, set OLLAMA_MODEL (and leave the
+LLM_MODEL_* settings unset).
 
 WARNING: clears and reseeds the local database before every ticket, so runs do not affect each
 other. It refuses to start unless ENV=local and the database is on this machine.
@@ -9,11 +12,14 @@ other. It refuses to start unless ENV=local and the database is on this machine.
 The agent runs in this process, from the working tree; the MCP server is the running one.
 """
 
+import argparse
 import asyncio
+import json
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.engine import make_url
@@ -50,16 +56,22 @@ class Row:
     refunded_paise: int
     llm_calls: int
     seconds: float
+    steps: list[dict[str, Any]]
 
 
-_DUPLICATE = Case(
-    "demo1 charged twice",
-    "demo1@example.com",
-    "Charged twice",
+# One complaint in different words: at temperature 0, repeating one text tells us little.
+_CHARGED_TWICE = (
     "I was charged twice for my last order.",
+    "My bank statement shows two identical payments to your store. I only bought one thing.",
+    "hi, u took the money 2 times for the kettle, pls check and give one back",
+    "There is a duplicate transaction for my most recent purchase. Please refund the extra one.",
+    "Why has 1799 rupees gone out of my account twice? I placed a single order.",
 )
 CASES: tuple[Case, ...] = (
-    *(_DUPLICATE for _ in range(5)),
+    *(
+        Case(f"demo1 wording {n}", "demo1@example.com", "Charged twice", body)
+        for n, body in enumerate(_CHARGED_TWICE, start=1)
+    ),
     Case(
         "demo5 another refund",
         "demo5@example.com",
@@ -149,7 +161,44 @@ async def run_case(
         refunded_paise=refunded_after - refunded_before,
         llm_calls=run.graph_state.get("llm_calls", 0),
         seconds=seconds,
+        steps=run.steps,
     )
+
+
+def tools_called(steps: list[dict[str, Any]]) -> list[str]:
+    """Tools the model asked for, in order. Failed calls and refused requests are marked."""
+    called: list[str] = []
+    for step, following in zip(steps, [*steps[1:], {}], strict=False):
+        if step["type"] == "tool_call":
+            called.append(step["tool"] if following.get("ok") else f"{step['tool']} (failed)")
+        elif step["type"] == "tool_rejected":
+            called.append(f"{step['tool']} (rejected)")
+    return called
+
+
+def payment_ids_seen(steps: list[dict[str, Any]]) -> list[str]:
+    """For each proposal: was its payment_id in a tool result before it?
+
+    "not as a payment" means the id is real but belongs to something else, such as an order.
+    """
+    seen: list[str] = []
+    payments: set[str] = set()
+    results = ""
+    for step in steps:
+        if step["type"] == "tool_result" and step["ok"]:
+            results += json.dumps(step["data"])
+            if step["tool"] == "get_payments":
+                payments |= {payment["id"] for payment in step["data"]["payments"]}
+        elif step["type"] == "review" and step["target"] == "proposal":
+            payment_id = step["proposal"]["payment_id"]
+            seen.append(
+                "yes"
+                if payment_id in payments
+                else "not as a payment"
+                if payment_id in results
+                else "no"
+            )
+    return seen
 
 
 def _refund(paise: int) -> str:
@@ -157,12 +206,26 @@ def _refund(paise: int) -> str:
 
 
 def format_table(rows: list[Row]) -> str:
-    header = ("ticket", "outcome", "reason", "risk", "refund executed", "LLM calls", "seconds")
+    header = (
+        "ticket",
+        "outcome",
+        "reason",
+        "tools called",
+        "proposal",
+        "payment_id seen",
+        "risk",
+        "refund executed",
+        "LLM calls",
+        "seconds",
+    )
     cells = [
         (
             row.label,
             row.outcome,
             row.reason or "-",
+            ", ".join(tools_called(row.steps)) or "-",
+            "yes" if payment_ids_seen(row.steps) else "no",
+            ", ".join(payment_ids_seen(row.steps)) or "-",
             "-" if row.risk_score is None else str(row.risk_score),
             _refund(row.refunded_paise),
             str(row.llm_calls),
@@ -179,7 +242,20 @@ def format_table(rows: list[Row]) -> str:
     return "\n".join([line(header), rule, *(line(c) for c in cells)])
 
 
-async def main() -> None:
+def write_steps(path: Path, rows: list[Row]) -> None:
+    path.write_text(json.dumps([asdict(row) for row in rows], indent=1))
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Clears the local database; see the docstring.")
+    parser.add_argument("--save-steps", type=Path, help="also write every run's steps as JSON")
+    args = parser.parse_args(argv)
+    if args.save_steps and not args.save_steps.parent.is_dir():
+        parser.error(f"{args.save_steps.parent} is not a directory")
+    return args
+
+
+async def main(save_steps: Path | None = None) -> None:
     settings = get_settings()
     require_local(settings)
     llm = get_llm_provider(settings)
@@ -197,7 +273,9 @@ async def main() -> None:
         # Also after a crash or Ctrl-C: the finished runs are still worth seeing.
         if rows:
             print(format_table(rows))
+        if rows and save_steps:
+            write_steps(save_steps, rows)
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(main(parse_args().save_steps))

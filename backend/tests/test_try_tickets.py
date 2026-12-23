@@ -65,11 +65,56 @@ def test_accepts_a_local_setup() -> None:
     try_tickets.require_local(_settings())
 
 
-def test_cases_are_demo1_five_times_then_the_four_others() -> None:
+def test_cases_are_five_wordings_of_demo1_then_the_four_others() -> None:
     cases = try_tickets.CASES
     assert len(cases) == 9
-    assert len(set(cases[:5])) == 1 and cases[0].email == "demo1@example.com"
+    assert {c.email for c in cases[:5]} == {"demo1@example.com"}
+    assert len({c.body for c in cases[:5]}) == 5
     assert [c.email for c in cases[5:7]] == ["demo5@example.com", "demo8@example.com"]
+
+
+ORDER, PAYMENT = "aaaaaaaa-0000-4000-8000-000000000001", "bbbbbbbb-0000-4000-8000-000000000002"
+GOT_ORDERS = {
+    "type": "tool_result", "tool": "get_orders", "ok": True, "data": {"orders": [{"id": ORDER}]},
+}  # fmt: skip
+GOT_PAYMENTS = {
+    "type": "tool_result", "tool": "get_payments", "ok": True,
+    "data": {"payments": [{"id": PAYMENT, "order_id": ORDER}]},
+}  # fmt: skip
+
+
+def _proposed(payment_id: str) -> dict[str, Any]:
+    return {"type": "review", "target": "proposal", "proposal": {"payment_id": payment_id}}
+
+
+@pytest.mark.parametrize(
+    ("steps", "expected"),
+    [
+        ([], []),
+        ([{"type": "review", "target": "reply", "reply": "Hi"}], []),
+        ([GOT_PAYMENTS, _proposed(PAYMENT)], ["yes"]),
+        ([_proposed(PAYMENT), GOT_PAYMENTS], ["no"]),
+        # A real id of the wrong thing is not the same mistake as an invented one.
+        ([GOT_ORDERS, GOT_PAYMENTS, _proposed(ORDER)], ["not as a payment"]),
+        ([_proposed(PAYMENT), GOT_PAYMENTS, _proposed(PAYMENT)], ["no", "yes"]),
+    ],
+)
+def test_payment_ids_seen(steps: list[dict[str, Any]], expected: list[str]) -> None:
+    assert try_tickets.payment_ids_seen(steps) == expected
+
+
+def test_tools_called_marks_failed_calls() -> None:
+    steps = [
+        {"type": "tool_call", "tool": "get_payments"},
+        {"type": "tool_result", "tool": "get_payments", "ok": False, "error": "x"},
+        {"type": "tool_call", "tool": "get_orders"},
+        GOT_ORDERS,
+        {"type": "tool_call", "tool": "search_kb"},
+        {"type": "tool_rejected", "tool": "issue_refund", "error": "x"},
+    ]
+    assert try_tickets.tools_called(steps) == [
+        "get_payments (failed)", "get_orders", "search_kb (failed)", "issue_refund (rejected)",
+    ]  # fmt: skip
 
 
 async def test_run_case_reseeds_and_reports_the_run(migrated_url: str) -> None:
@@ -102,18 +147,38 @@ async def test_run_case_reseeds_and_reports_the_run(migrated_url: str) -> None:
     assert left == 0, "the database is seeded again before the run"
     assert (row.outcome, row.reason, row.risk_score) == ("replied", None, None)
     assert (row.refunded_paise, row.llm_calls) == (0, 3)
+    assert [step["type"] for step in row.steps] == ["triage", "thought", "review", "reply"]
+
+
+def test_a_bad_save_path_is_refused_before_any_run(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit):
+        try_tickets.parse_args(["--save-steps", str(tmp_path / "missing" / "steps.json")])
+    good = tmp_path / "steps.json"
+    assert try_tickets.parse_args(["--save-steps", str(good)]).save_steps == good
 
 
 def test_table_shows_every_column() -> None:
+    steps = [
+        {"type": "tool_call", "tool": "get_payments"},
+        GOT_PAYMENTS,
+        _proposed(PAYMENT),
+    ]
     rows = [
-        try_tickets.Row("a", "action_executed", None, 12, 179_900, 4, 8.26),
-        try_tickets.Row("b", "needs_human", "invalid_output", None, 0, 3, 4.0),
+        try_tickets.Row("a", "action_executed", None, 12, 179_900, 4, 8.26, steps),
+        try_tickets.Row("b", "needs_human", "invalid_output", None, 0, 3, 4.0, []),
     ]
 
-    lines = try_tickets.format_table(rows).splitlines()
+    header, _, first, second = (
+        [c.strip() for c in line.strip("|").split("|")]
+        for line in try_tickets.format_table(rows).splitlines()
+    )
 
-    assert [c.strip() for c in lines[0].strip("|").split("|")] == [
-        "ticket", "outcome", "reason", "risk", "refund executed", "LLM calls", "seconds",
+    assert header == [
+        "ticket", "outcome", "reason", "tools called", "proposal", "payment_id seen",
+        "risk", "refund executed", "LLM calls", "seconds",
     ]  # fmt: skip
-    assert "yes (Rs 1799.00)" in lines[2] and "8.3" in lines[2]
-    assert "invalid_output" in lines[3] and "| no " in lines[3]
+    assert first == [
+        "a", "action_executed", "-", "get_payments", "yes", "yes",
+        "12", "yes (Rs 1799.00)", "4", "8.3",
+    ]  # fmt: skip
+    assert second == ["b", "needs_human", "invalid_output", "-", "no", "-", "-", "no", "3", "4.0"]
