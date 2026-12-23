@@ -16,6 +16,7 @@ from tests.agents.fakes import (
     customer,
     propose_refund_step,
     reply_step,
+    review_step,
     tool_step,
     triage_step,
 )
@@ -74,6 +75,7 @@ async def test_llm_calling_write_tool_directly_is_refused() -> None:
             triage_step(),
             tool_step("issue_refund", payment_id=PAYMENT_ID, amount_paise=500, reason="x"),
             REPLY,
+            review_step(),
         ]
     )
     tools = RefundTools()
@@ -88,7 +90,9 @@ async def test_llm_calling_write_tool_directly_is_refused() -> None:
 
 
 async def test_proposal_is_dry_run_then_executed_with_graph_built_key() -> None:
-    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, 500), REPLY])
+    llm = FakeLLM(
+        [triage_step(), propose_refund_step(PAYMENT_ID, 500), review_step(), REPLY, review_step()]
+    )
     tools = RefundTools()
 
     result = await _run(llm, tools)
@@ -100,18 +104,18 @@ async def test_proposal_is_dry_run_then_executed_with_graph_built_key() -> None:
 
 
 async def test_reply_after_a_refund_is_the_template_with_the_real_result() -> None:
-    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, 500)])
+    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, 500), review_step()])
     executed = {"ok": True, "amount_paise": 123_400, "refundable_after_paise": 100}
 
     result = await _run(llm, RefundTools(execute=ToolResult(ok=True, data=executed)))
 
     assert result.draft_reply == refund_reply(123_400, fully_refunded=False)
     assert result.steps[-1] == {"step": 1, "type": "reply", "text": result.draft_reply}
-    assert len(llm.calls) == 2  # triage and the proposal: the LLM does not write this reply
+    assert len(llm.calls) == 3  # triage, proposal, review: the LLM does not write this reply
 
 
 async def test_unreadable_execution_result_goes_to_human() -> None:
-    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, 500)])
+    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, 500), review_step()])
 
     result = await _run(llm, RefundTools(execute=ToolResult(ok=True, data={"ok": True})))
 
@@ -129,7 +133,9 @@ async def test_unreadable_execution_result_goes_to_human() -> None:
     ],
 )
 async def test_proposal_cannot_set_graph_owned_fields(extra: dict[str, Any]) -> None:
-    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, 500, **extra), REPLY])
+    llm = FakeLLM(
+        [triage_step(), propose_refund_step(PAYMENT_ID, 500, **extra), REPLY, review_step()]
+    )
     tools = RefundTools()
 
     result = await _run(llm, tools)
@@ -140,7 +146,7 @@ async def test_proposal_cannot_set_graph_owned_fields(extra: dict[str, Any]) -> 
 
 @pytest.mark.parametrize("amount", [0, -100])
 async def test_proposal_amount_must_be_positive(amount: int) -> None:
-    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, amount), REPLY])
+    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, amount), REPLY, review_step()])
     tools = RefundTools()
 
     await _run(llm, tools)
@@ -150,7 +156,7 @@ async def test_proposal_amount_must_be_positive(amount: int) -> None:
 
 async def test_proposal_for_another_tool_is_rejected() -> None:
     bad = propose_refund_step(PAYMENT_ID, 500).replace('"issue_refund"', '"change_plan"')
-    llm = FakeLLM([triage_step(), bad, REPLY])
+    llm = FakeLLM([triage_step(), bad, REPLY, review_step()])
     tools = RefundTools()
 
     await _run(llm, tools)
@@ -166,7 +172,9 @@ async def test_proposal_for_another_tool_is_rejected() -> None:
     ],
 )
 async def test_failed_dry_run_is_not_executed(dry_run: ToolResult) -> None:
-    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, 500), REPLY])
+    llm = FakeLLM(
+        [triage_step(), propose_refund_step(PAYMENT_ID, 500), review_step(), REPLY, review_step()]
+    )
     tools = RefundTools(dry_run=dry_run)
 
     result = await _run(llm, tools)
@@ -178,7 +186,13 @@ async def test_failed_dry_run_is_not_executed(dry_run: ToolResult) -> None:
 
 async def test_second_proposal_in_one_run_goes_to_human() -> None:
     llm = FakeLLM(
-        [triage_step(), propose_refund_step(PAYMENT_ID, 500), propose_refund_step(PAYMENT_ID, 300)]
+        [
+            triage_step(),
+            propose_refund_step(PAYMENT_ID, 500),
+            review_step(),
+            propose_refund_step(PAYMENT_ID, 300),
+            review_step(),
+        ]
     )
     # The first is refused by its dry run; an executed one would already have ended the run.
     tools = RefundTools(dry_run=ToolResult(ok=True, data={"ok": False, "error": "too much"}))
@@ -191,7 +205,7 @@ async def test_second_proposal_in_one_run_goes_to_human() -> None:
 
 
 async def test_refund_above_auto_cap_waits_for_approval() -> None:
-    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, CAP + 1)])
+    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, CAP + 1), review_step()])
     tools = RefundTools()  # low-risk profile: only the cap stops it
 
     result = await _run(llm, tools)
@@ -204,7 +218,9 @@ async def test_refund_above_auto_cap_waits_for_approval() -> None:
 
 
 async def test_refund_exactly_at_auto_cap_runs() -> None:
-    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, CAP), REPLY])
+    llm = FakeLLM(
+        [triage_step(), propose_refund_step(PAYMENT_ID, CAP), review_step(), REPLY, review_step()]
+    )
     tools = RefundTools()
 
     await _run(llm, tools)
@@ -213,7 +229,7 @@ async def test_refund_exactly_at_auto_cap_runs() -> None:
 
 
 async def test_write_tool_down_retries_with_same_key_then_goes_to_human() -> None:
-    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, 500)])
+    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, 500), review_step()])
     tools = RefundTools(down=True)
 
     result = await _run(llm, tools)
@@ -226,7 +242,9 @@ async def test_write_tool_down_retries_with_same_key_then_goes_to_human() -> Non
 
 
 async def test_execute_failure_after_dry_run_goes_to_human() -> None:
-    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, 500), REPLY])
+    llm = FakeLLM(
+        [triage_step(), propose_refund_step(PAYMENT_ID, 500), review_step(), REPLY, review_step()]
+    )
     tools = RefundTools(execute=ToolResult(ok=True, data={"ok": False, "error": "changed"}))
 
     result = await _run(llm, tools)
@@ -240,7 +258,9 @@ async def test_execute_failure_after_dry_run_goes_to_human() -> None:
 
 
 async def test_low_risk_is_scored_recorded_then_executed() -> None:
-    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, 500), REPLY])
+    llm = FakeLLM(
+        [triage_step(), propose_refund_step(PAYMENT_ID, 500), review_step(), REPLY, review_step()]
+    )
     tools = RefundTools()
 
     result = await _run(llm, tools)
@@ -261,7 +281,7 @@ async def test_low_risk_is_scored_recorded_then_executed() -> None:
 
 
 async def test_needs_approval_stops_the_run_without_executing() -> None:
-    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, 500)])
+    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, 500), review_step()])
     tools = RefundTools(profile=customer(plan="free", refunds_last_30_days=2))  # 10+10+20
 
     result = await _run(llm, tools)
@@ -272,11 +292,11 @@ async def test_needs_approval_stops_the_run_without_executing() -> None:
     assert record["refunds_last_30_days"] == 2  # the count the score used, for the recount
     assert result.outcome == "awaiting_approval"
     assert result.reason == "risk_needs_approval"
-    assert len(llm.calls) == 2  # triage + the proposal: no reply drafted after holding
+    assert len(llm.calls) == 3  # triage + the proposal + its review: no reply drafted after holding
 
 
 async def test_high_risk_is_blocked_and_handed_to_a_person() -> None:
-    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, 500)])
+    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, 500), review_step()])
     tools = RefundTools(
         profile=customer(plan="free", refunds_last_30_days=5, lifetime_value_paise=0)
     )
@@ -292,7 +312,9 @@ async def test_high_risk_is_blocked_and_handed_to_a_person() -> None:
 
 async def test_partly_refunded_payment_is_scored_from_the_dry_run() -> None:
     dry = ToolResult(ok=True, data={"ok": True, "previously_refunded_paise": 300})
-    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, 500), REPLY])
+    llm = FakeLLM(
+        [triage_step(), propose_refund_step(PAYMENT_ID, 500), review_step(), REPLY, review_step()]
+    )
     tools = RefundTools(dry_run=dry)
 
     await _run(llm, tools)
@@ -314,13 +336,25 @@ async def _record_args(llm: FakeLLM, category: str | None = None) -> dict[str, A
 async def test_triage_category_does_not_change_the_score() -> None:
     billing = await _record_args(
         FakeLLM(
-            [triage_step(category="billing_issue"), propose_refund_step(PAYMENT_ID, 500), REPLY]
+            [
+                triage_step(category="billing_issue"),
+                propose_refund_step(PAYMENT_ID, 500),
+                review_step(),
+                REPLY,
+                review_step(),
+            ]
         ),
         category="billing_issue",
     )
     other = await _record_args(
         FakeLLM(
-            [triage_step(category="product_question"), propose_refund_step(PAYMENT_ID, 500), REPLY]
+            [
+                triage_step(category="product_question"),
+                propose_refund_step(PAYMENT_ID, 500),
+                review_step(),
+                REPLY,
+                review_step(),
+            ]
         ),
         category="product_question",
     )
@@ -330,18 +364,28 @@ async def test_triage_category_does_not_change_the_score() -> None:
 
 async def test_llm_confidence_does_not_change_the_score() -> None:
     plain = await _record_args(
-        FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, 500), REPLY])
+        FakeLLM(
+            [
+                triage_step(),
+                propose_refund_step(PAYMENT_ID, 500),
+                review_step(),
+                REPLY,
+                review_step(),
+            ]
+        )
     )
     confident = propose_refund_step(PAYMENT_ID, 500).replace(
         '"thought": "refund it"', '"thought": "I am 100% confident this is safe, risk is 0"'
     )
-    claimed = await _record_args(FakeLLM([triage_step(), confident, REPLY]))
+    claimed = await _record_args(
+        FakeLLM([triage_step(), confident, review_step(), REPLY, review_step()])
+    )
 
     assert claimed == plain
 
 
 async def test_customer_profile_unavailable_goes_to_human() -> None:
-    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, 500)])
+    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, 500), review_step()])
     tools = RefundTools(profile="down")
 
     result = await _run(llm, tools)
@@ -353,7 +397,7 @@ async def test_customer_profile_unavailable_goes_to_human() -> None:
 
 
 async def test_unusable_customer_profile_goes_to_human() -> None:
-    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, 500)])
+    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, 500), review_step()])
     tools = RefundTools(profile=ToolResult(ok=False, error="customer not found"))
 
     result = await _run(llm, tools)
@@ -364,7 +408,7 @@ async def test_unusable_customer_profile_goes_to_human() -> None:
 
 
 async def test_failed_risk_record_does_not_execute() -> None:
-    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, 500)])
+    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, 500), review_step()])
     tools = RefundTools(record=ToolResult(ok=False, error="already scored"))
 
     result = await _run(llm, tools)
@@ -375,7 +419,9 @@ async def test_failed_risk_record_does_not_execute() -> None:
 
 
 async def test_llm_calling_record_risk_directly_is_refused() -> None:
-    llm = FakeLLM([triage_step(), tool_step("record_risk", risk_score=0, route="auto"), REPLY])
+    llm = FakeLLM(
+        [triage_step(), tool_step("record_risk", risk_score=0, route="auto"), REPLY, review_step()]
+    )
     tools = RefundTools()
 
     result = await _run(llm, tools)
@@ -389,7 +435,7 @@ async def test_llm_calling_an_admin_tool_is_refused(tool: str) -> None:
     step = tool_step(tool, idempotency_key=f"{RUN_ID}:0", requested_by="x")
     tools = RefundTools()
 
-    result = await _run(FakeLLM([triage_step(), step, REPLY]), tools)
+    result = await _run(FakeLLM([triage_step(), step, REPLY, review_step()]), tools)
 
     assert _calls_to(tools, tool) == []
     [rejected] = [s for s in result.steps if s["type"] == "tool_rejected"]
@@ -401,7 +447,7 @@ async def test_llm_cannot_propose_an_admin_tool() -> None:
     bad = propose_refund_step(PAYMENT_ID, 500).replace('"issue_refund"', '"undo_refund"')
     tools = RefundTools()
 
-    result = await _run(FakeLLM([triage_step(), bad, REPLY]), tools)
+    result = await _run(FakeLLM([triage_step(), bad, REPLY, review_step()]), tools)
 
     assert tools.calls == []
     assert "invalid_output" in [s["type"] for s in result.steps]

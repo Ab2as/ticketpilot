@@ -13,6 +13,7 @@ def _settings(**overrides: object) -> Settings:
         "llm_provider": "ollama",
         "ollama_base_url": "http://ollama.test",
         "ollama_model": "test-model",
+        "llm_context_tokens": 12_345,
     }
     base.update(overrides)
     return Settings(**base)  # type: ignore[arg-type]
@@ -34,6 +35,8 @@ async def test_ollama_complete_parses_response() -> None:
         body = json.loads(request.content)
         assert body["model"] == "test-model"
         assert body["stream"] is False
+        # Without num_ctx Ollama uses a small default and silently drops the oldest messages.
+        assert body["options"]["num_ctx"] == 12_345
         assert body["messages"] == [{"role": "user", "content": "hi"}]
         return httpx.Response(
             200,

@@ -24,6 +24,7 @@ from tests.agents.fakes import (
     customer,
     propose_refund_step,
     reply_step,
+    review_step,
     tool_step,
     triage_step,
 )
@@ -54,7 +55,12 @@ async def test_post_creates_ticket_and_saves_agent_run(
     api: Any, sessionmaker: async_sessionmaker[AsyncSession]
 ) -> None:
     llm = FakeLLM(
-        [triage_step(), tool_step("get_orders", limit=2), reply_step("Your order is on its way.")]
+        [
+            triage_step(),
+            tool_step("get_orders", limit=2),
+            reply_step("Your order is on its way."),
+            review_step(),
+        ]
     )
     client = api(make_runner(sessionmaker, llm))
 
@@ -69,19 +75,22 @@ async def test_post_creates_ticket_and_saves_agent_run(
         "tool_call",
         "tool_result",
         "thought",
+        "review",
         "reply",
     ]
     assert run.steps[2]["args"]["customer_id"] == str(ticket.customer_id)
     assert run.graph_state["outcome"] == "replied"
     assert run.graph_state["draft_reply"] == "Your order is on its way."
-    assert (run.tokens_in, run.tokens_out) == (30, 15)
+    assert (run.tokens_in, run.tokens_out) == (40, 20)
     assert run.latency_ms >= 0
 
 
 async def test_triage_category_and_priority_are_saved_on_ticket(
     api: Any, sessionmaker: async_sessionmaker[AsyncSession]
 ) -> None:
-    llm = FakeLLM([triage_step("delivery_issue", "high"), reply_step("It is on its way.")])
+    llm = FakeLLM(
+        [triage_step("delivery_issue", "high"), reply_step("It is on its way."), review_step()]
+    )
     client = api(make_runner(sessionmaker, llm))
 
     response = await client.post("/tickets", json=NEW_TICKET)
@@ -112,7 +121,16 @@ async def test_failed_triage_saves_escalation_and_escalates_ticket(
 async def test_ticket_ids_are_random_uuids(
     api: Any, sessionmaker: async_sessionmaker[AsyncSession]
 ) -> None:
-    llm = FakeLLM([triage_step(), reply_step("One."), triage_step(), reply_step("Two.")])
+    llm = FakeLLM(
+        [
+            triage_step(),
+            reply_step("One."),
+            review_step(),
+            triage_step(),
+            reply_step("Two."),
+            review_step(),
+        ]
+    )
     client = api(make_runner(sessionmaker, llm))
 
     first = uuid.UUID((await client.post("/tickets", json=NEW_TICKET)).json()["ticket_id"])
@@ -168,7 +186,9 @@ async def test_mcp_not_configured_gives_needs_human_and_escalates(
 async def test_stream_replays_finished_run_from_database(
     api: Any, sessionmaker: async_sessionmaker[AsyncSession]
 ) -> None:
-    llm = FakeLLM([triage_step(), tool_step("get_customer"), reply_step("All good.")])
+    llm = FakeLLM(
+        [triage_step(), tool_step("get_customer"), reply_step("All good."), review_step()]
+    )
     client = api(make_runner(sessionmaker, llm))
     ticket_id = (await client.post("/tickets", json=NEW_TICKET)).json()["ticket_id"]
 
@@ -183,6 +203,7 @@ async def test_stream_replays_finished_run_from_database(
         "tool_call",
         "tool_result",
         "thought",
+        "review",
         "reply",
         "done",
     ]
@@ -239,7 +260,7 @@ async def test_agent_run_row_exists_before_any_write_action(
     api: Any, sessionmaker: async_sessionmaker[AsyncSession]
 ) -> None:
     payment_id = str(uuid.uuid4())
-    llm = FakeLLM([triage_step(), propose_refund_step(payment_id, 500)])
+    llm = FakeLLM([triage_step(), propose_refund_step(payment_id, 500), review_step()])
     tools = _RunRowCheckingTools(sessionmaker)
     client = api(make_runner(sessionmaker, llm, tools_factory=fake_tools_factory(tools)))
 
@@ -257,7 +278,7 @@ async def test_agent_run_row_exists_before_any_write_action(
 async def test_refund_needing_approval_sets_ticket_awaiting_approval(
     api: Any, sessionmaker: async_sessionmaker[AsyncSession]
 ) -> None:
-    llm = FakeLLM([triage_step(), propose_refund_step(str(uuid.uuid4()), 500)])
+    llm = FakeLLM([triage_step(), propose_refund_step(str(uuid.uuid4()), 500), review_step()])
     tools = RefundTools(profile=customer(plan="free", refunds_last_30_days=2))  # score 40
     client = api(make_runner(sessionmaker, llm, tools_factory=fake_tools_factory(tools)))
 
@@ -273,7 +294,7 @@ async def test_refund_needing_approval_sets_ticket_awaiting_approval(
 async def test_blocked_refund_escalates_ticket(
     api: Any, sessionmaker: async_sessionmaker[AsyncSession]
 ) -> None:
-    llm = FakeLLM([triage_step(), propose_refund_step(str(uuid.uuid4()), 500)])
+    llm = FakeLLM([triage_step(), propose_refund_step(str(uuid.uuid4()), 500), review_step()])
     tools = RefundTools(
         profile=customer(plan="free", refunds_last_30_days=5, lifetime_value_paise=0)
     )
@@ -308,7 +329,7 @@ async def test_stream_never_sends_raw_tool_data(
 ) -> None:
     data = {"email": PRIVATE_MARKER, "orders": [{"id": 1}, {"id": 2}]}
     tools = FakeTools({"get_orders": ToolResult(ok=True, data=data)})
-    llm = FakeLLM([triage_step(), tool_step("get_orders"), reply_step("Checked.")])
+    llm = FakeLLM([triage_step(), tool_step("get_orders"), reply_step("Checked."), review_step()])
     client = api(make_runner(sessionmaker, llm, tools_factory=fake_tools_factory(tools)))
     ticket_id = (await client.post("/tickets", json=NEW_TICKET)).json()["ticket_id"]
 
@@ -392,7 +413,7 @@ async def test_replay_leaves_out_a_reply_that_was_replaced(
 ) -> None:
     """After an undo the saved run must not still tell the customer they were refunded."""
     tools = RefundTools()
-    llm = FakeLLM([triage_step(), propose_refund_step(str(uuid.uuid4()), 500)])
+    llm = FakeLLM([triage_step(), propose_refund_step(str(uuid.uuid4()), 500), review_step()])
     client = api(make_runner(sessionmaker, llm, tools_factory=fake_tools_factory(tools)))
     ticket_id = (await client.post("/tickets", json=NEW_TICKET)).json()["ticket_id"]
     before = await client.get(f"/tickets/{ticket_id}/stream")

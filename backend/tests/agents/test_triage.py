@@ -8,7 +8,7 @@ from app.agents.prompts.triage import INVALID_TRIAGE_FEEDBACK
 from app.agents.triage import TriageResult
 from app.core.config import Settings
 from app.core.llm import LLMError
-from tests.agents.fakes import FakeLLM, FakeTools, reply_step, tool_step, triage_step
+from tests.agents.fakes import FakeLLM, FakeTools, reply_step, review_step, tool_step, triage_step
 
 CUSTOMER_ID = uuid.UUID("11111111-1111-4111-8111-111111111111")
 OTHER_CUSTOMER = "22222222-2222-4222-8222-222222222222"
@@ -21,6 +21,7 @@ def _settings(**overrides: Any) -> Settings:
         "agent_max_retries": 2,
         "agent_retry_backoff_seconds": 0,
         "llm_model_triage": None,
+        "llm_model_reviewer": None,
     }
     return Settings(**(base | overrides))
 
@@ -41,7 +42,9 @@ async def _run(llm: FakeLLM, tools: FakeTools | None = None, **overrides: Any) -
 
 
 async def test_triage_result_is_returned_and_resolver_runs() -> None:
-    llm = FakeLLM([triage_step("delivery_issue", "high", True), reply_step("It is delayed.")])
+    llm = FakeLLM(
+        [triage_step("delivery_issue", "high", True), reply_step("It is delayed."), review_step()]
+    )
 
     result = await _run(llm)
 
@@ -57,15 +60,15 @@ async def test_triage_result_is_returned_and_resolver_runs() -> None:
         "fallback": False,
     }
     assert result.outcome == "replied"
-    assert result.llm_calls == 2
+    assert result.llm_calls == 3  # triage, resolver, review
 
 
 async def test_category_is_passed_to_resolver_as_context() -> None:
-    llm = FakeLLM([triage_step("billing_issue"), reply_step("Checked.")])
+    llm = FakeLLM([triage_step("billing_issue"), reply_step("Checked."), review_step()])
 
     await _run(llm)
 
-    triage_messages, resolver_messages = llm.calls
+    triage_messages, resolver_messages, _ = llm.calls
     assert "billing_issue" not in triage_messages[1].content
     first_user = resolver_messages[1].content
     assert "billing_issue" in first_user
@@ -73,7 +76,9 @@ async def test_category_is_passed_to_resolver_as_context() -> None:
 
 
 async def test_fenced_triage_json_is_accepted() -> None:
-    llm = FakeLLM(["```json\n" + triage_step("plan_change") + "\n```", reply_step("Done.")])
+    llm = FakeLLM(
+        ["```json\n" + triage_step("plan_change") + "\n```", reply_step("Done."), review_step()]
+    )
 
     result = await _run(llm)
 
@@ -82,13 +87,19 @@ async def test_fenced_triage_json_is_accepted() -> None:
 
 
 async def test_escalation_category_from_successful_triage_still_runs_resolver() -> None:
-    llm = FakeLLM([triage_step("escalation", "urgent", True), reply_step("A teammate will help.")])
+    llm = FakeLLM(
+        [
+            triage_step("escalation", "urgent", True),
+            reply_step("A teammate will help."),
+            review_step(),
+        ]
+    )
 
     result = await _run(llm)
 
     assert result.outcome == "replied"
     assert result.triage is not None and result.triage.fallback is False
-    assert len(llm.calls) == 2
+    assert len(llm.calls) == 3
 
 
 async def test_customer_id_in_triage_output_is_ignored() -> None:
@@ -97,6 +108,7 @@ async def test_customer_id_in_triage_output_is_ignored() -> None:
             triage_step(customer_id=OTHER_CUSTOMER),
             tool_step("get_customer"),
             reply_step("Found it."),
+            review_step(),
         ]
     )
     tools = FakeTools()
@@ -112,7 +124,9 @@ async def test_customer_id_in_triage_output_is_ignored() -> None:
 
 
 async def test_bad_json_is_retried_once_with_feedback() -> None:
-    llm = FakeLLM(["not json", triage_step("account_access"), reply_step("Try a reset.")])
+    llm = FakeLLM(
+        ["not json", triage_step("account_access"), reply_step("Try a reset."), review_step()]
+    )
 
     result = await _run(llm)
 
@@ -166,7 +180,7 @@ async def test_llm_down_during_triage_falls_back_and_skips_resolver() -> None:
 
 
 async def test_triage_recovers_after_one_transient_llm_error() -> None:
-    llm = FakeLLM([LLMError("blip"), triage_step(), reply_step("Hello.")])
+    llm = FakeLLM([LLMError("blip"), triage_step(), reply_step("Hello."), review_step()])
 
     result = await _run(llm)
 
@@ -178,19 +192,19 @@ async def test_triage_recovers_after_one_transient_llm_error() -> None:
 
 
 async def test_triage_uses_its_own_model_setting() -> None:
-    llm = FakeLLM([triage_step(), reply_step("Hi.")])
+    llm = FakeLLM([triage_step(), reply_step("Hi."), review_step()])
 
     await _run(llm, llm_model_triage="small-model")
 
-    assert llm.models == ["small-model", None]
+    assert llm.models == ["small-model", None, None]
 
 
 async def test_triage_model_defaults_to_the_resolver_model() -> None:
-    llm = FakeLLM([triage_step(), reply_step("Hi.")])
+    llm = FakeLLM([triage_step(), reply_step("Hi."), review_step()])
 
     await _run(llm)
 
-    assert llm.models == [None, None]
+    assert llm.models == [None, None, None]
 
 
 def test_llm_model_triage_is_read_from_the_environment(monkeypatch: Any) -> None:

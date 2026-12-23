@@ -1,14 +1,20 @@
-r"""The agent graph: triage -> read ticket -> read-only tools -> optional action -> draft reply.
+r"""The agent graph: triage -> read ticket -> read-only tools -> review -> optional action or reply.
 
     triage -> start -> agent -> tools -> agent -> ... -> END
        \-> END (needs human) when triage failed and fell back
-                      agent -> act (dry run, risk score, then execute) -> END
-                                \-> agent (the dry run was refused)
+    agent -> review (every proposal and every draft reply)
+               |-> act (dry run, risk score, then execute) -> END
+               |     \-> agent (the dry run was refused)
+               |-> END (the approved draft reply)
+               |-> agent (revise, at most MAX_REVISIONS times per run)
+               \-> END (needs human: escalated, failed, too large or too many revisions)
 
 Safety in code, not only in the prompt:
 - triage output is advisory only (see app/agents/triage.py): it is context for the resolver,
   never used for authorization, for customer_id or alone to allow an action;
 - only the read tools in READ_TOOLS can be called, with validated arguments;
+- the reviewer (app/agents/reviewer.py) can only make a run stricter: its "approve" leads to
+  act, which runs every check below and never sees the verdict;
 - the LLM can only propose a write action; the act node calls the write tool, first as a
   dry run and, only if that succeeded, scores it (app/safety/risk.py, from tool results the
   graph fetched itself, never triage or LLM claims) and records the score. Only route "auto"
@@ -50,7 +56,9 @@ from app.agents.prompts.resolver import (
     ticket_message,
     tool_result_message,
 )
+from app.agents.prompts.reviewer import revise_message
 from app.agents.replies import AWAITING_APPROVAL_REPLY, NEEDS_HUMAN_REPLY, refund_reply
+from app.agents.reviewer import run_review
 from app.agents.tools import ToolArgsError, build_tool_args
 from app.agents.triage import TriageResult, run_triage
 from app.core.config import Settings
@@ -60,6 +68,8 @@ from app.safety.risk import RiskAssessment, assess
 
 # Format or policy corrections the model gets per run before the run is handed to a human.
 MAX_CORRECTIONS = 1
+# Times per run the reviewer may send work back, counted over proposals and replies together.
+MAX_REVISIONS = 2
 # Tool results are cut to this many characters before they go into the prompt.
 MAX_TOOL_RESULT_CHARS = 6000
 
@@ -118,10 +128,15 @@ class _State(TypedDict):
     tokens_in: int
     tokens_out: int
     pending: dict[str, Any] | None
-    # A proposed action waiting for the act node, and how many proposals this run has had.
+    # What the review node checks next: exactly one of these is set when it runs. An approved
+    # proposal stays set for the act node.
     proposal: RefundProposal | None
+    reply: str | None
+    revisions: int
+    review_llm_calls: int
+    # Proposals that reached the act node; ones the reviewer sent back do not count.
     actions_taken: int
-    next: Literal["start", "agent", "tools", "act", "end"]
+    next: Literal["start", "agent", "tools", "review", "act", "end"]
     outcome: Outcome | None
     draft_reply: str | None
     reason: str | None
@@ -139,6 +154,27 @@ async def _no_emit(event: dict[str, Any]) -> None:
 def _succeeded(result: ToolResult) -> bool:
     """A write tool call that went through and whose result says ok."""
     return result.ok and isinstance(result.data, dict) and result.data.get("ok") is True
+
+
+def _evidence(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Every tool result of the run for the reviewer, uncut, with the arguments that led to it.
+
+    The arguments show whether a result is complete (e.g. limit=1). Exact repeats are left out.
+    """
+    evidence: list[dict[str, Any]] = []
+    args: dict[str, Any] = {}
+    for step in steps:
+        match step["type"]:
+            case "tool_call":
+                args = {k: v for k, v in step["args"].items() if k != "customer_id"}
+            case "action_proposed":
+                args = {k: v for k, v in step.items() if k not in ("step", "type", "action")}
+            case "tool_result" | "action_dry_run":
+                result = {k: step[k] for k in ("ok", "data", "error") if k in step}
+                item = {"tool": step["tool"], "args": args, **result}
+                if item not in evidence:
+                    evidence.append(item)
+    return evidence
 
 
 def _build_graph(
@@ -258,17 +294,10 @@ def _build_graph(
                 return await correct(
                     state, update, "reply_rejected", ACTION_CLAIM_FEEDBACK, "reply_claims_action"
                 )
-            steps = await record(merged, {"type": "reply", "text": reply})
-            return {
-                **update,
-                "steps": steps,
-                "next": "end",
-                "outcome": "replied",
-                "draft_reply": reply,
-            }
+            return {**update, "proposal": None, "reply": reply, "next": "review"}
 
         if decision.action == "propose":
-            return {**update, "steps": steps, "proposal": decision.proposal, "next": "act"}
+            return {**update, "proposal": decision.proposal, "reply": None, "next": "review"}
 
         tool = decision.tool or ""
         try:
@@ -283,6 +312,62 @@ def _build_graph(
                 "next": "agent",
             }
         return {**update, "pending": {"tool": tool, "args": args}, "next": "tools"}
+
+    async def review(state: _State) -> dict[str, Any]:
+        """Check a proposal or a draft reply. Only the checks after it can allow anything."""
+        proposal, reply = state["proposal"], state["reply"]
+        if (proposal is None) == (reply is None):  # the agent node sets exactly one
+            return await needs_human(state, "internal_error")
+        proposed = proposal.model_dump(mode="json") if proposal else None
+        run = await run_review(
+            subject=ticket.subject,
+            body=ticket.body,
+            tool_results=_evidence(state["steps"]),
+            proposed_action=proposed,
+            draft_reply=reply,
+            llm=llm,
+            settings=settings,
+        )
+        update: dict[str, Any] = {
+            "review_llm_calls": state["review_llm_calls"] + run.llm_calls,
+            "tokens_in": state["tokens_in"] + run.tokens_in,
+            "tokens_out": state["tokens_out"] + run.tokens_out,
+        }
+        event: dict[str, Any] = {
+            "type": "review",
+            "target": "proposal" if proposal else "reply",
+            "verdict": run.output.verdict if run.output else None,
+            "feedback": run.output.feedback if run.output else None,
+        }
+        event |= {"proposal": proposed} if proposal else {"reply": reply}
+        update["steps"] = await record(state, event)
+        state = {**state, "steps": update["steps"]}
+
+        if run.output is None:
+            return {**update, **(await needs_human(state, run.failure or "reviewer_failed"))}
+        if run.output.verdict == "escalate":
+            return {**update, **(await needs_human(state, "reviewer_escalated"))}
+        if run.output.verdict == "revise":
+            if state["revisions"] >= MAX_REVISIONS:
+                return {**update, **(await needs_human(state, "revise_limit"))}
+            feedback = ChatMessage(role="user", content=revise_message(run.output.feedback))
+            return {
+                **update,
+                "messages": [*state["messages"], feedback],
+                "revisions": state["revisions"] + 1,
+                "proposal": None,
+                "reply": None,
+                "next": "agent",
+            }
+        if proposal:
+            return {**update, "next": "act"}
+        return {
+            **update,
+            "steps": await record(state, {"type": "reply", "text": reply}),
+            "next": "end",
+            "outcome": "replied",
+            "draft_reply": reply,
+        }
 
     async def call_with_retries(tool: str, args: dict[str, Any]) -> ToolResult | None:
         """None when the tool stayed unreachable. Safe for write tools: same key on every try."""
@@ -429,11 +514,13 @@ def _build_graph(
     graph.add_node("start", start)
     graph.add_node("agent", agent)
     graph.add_node("tools", call_tool)
+    graph.add_node("review", review)
     graph.add_node("act", act)
     graph.set_entry_point("triage")
     graph.add_conditional_edges("triage", route, ["start", END])
     graph.add_edge("start", "agent")
-    graph.add_conditional_edges("agent", route, ["agent", "tools", "act", END])
+    graph.add_conditional_edges("agent", route, ["agent", "tools", "review", END])
+    graph.add_conditional_edges("review", route, ["agent", "act", END])
     graph.add_conditional_edges("tools", route, ["agent", END])
     graph.add_conditional_edges("act", route, ["agent", END])
     return graph.compile()
@@ -465,6 +552,9 @@ async def run_resolver(
         "tokens_out": 0,
         "pending": None,
         "proposal": None,
+        "reply": None,
+        "revisions": 0,
+        "review_llm_calls": 0,
         "actions_taken": 0,
         "next": "agent",
         "outcome": None,
@@ -492,6 +582,6 @@ async def run_resolver(
         steps=final["steps"],
         tokens_in=final["tokens_in"],
         tokens_out=final["tokens_out"],
-        llm_calls=final["llm_calls"] + final["triage_llm_calls"],
+        llm_calls=final["llm_calls"] + final["triage_llm_calls"] + final["review_llm_calls"],
         triage=final["triage"],
     )
