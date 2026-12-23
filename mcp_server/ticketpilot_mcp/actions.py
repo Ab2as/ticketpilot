@@ -7,7 +7,7 @@ The agent graph calls these per action, never on the LLM's request:
    "proposed", "approval" makes it "pending_approval", "blocked" makes it "blocked".
 3. issue_refund(dry_run=False) with the same idempotency key runs only for a row scored
    "auto" below the approval threshold and not above the auto-refund cap. Under a per-customer
-   lock it recounts the customer's recent refunds (lock_and_recount_refunds), re-checks the
+   lock it recounts the customer's recent refunds (_refund_count_changed), re-checks the
    rules with the payment row locked, makes the refund and marks the audit row "executed"
    with an undo payload.
 
@@ -194,6 +194,7 @@ async def _dry_run(session: AsyncSession, params: IssueRefundInput) -> RefundRes
 async def _execute(
     session: AsyncSession, params: IssueRefundInput, now: datetime, auto_cap_paise: int
 ) -> RefundResultOut:
+    await lock_customer(session, params.customer_id)
     # Locking the audit row serializes concurrent executions of the same key.
     action = await _find(session, params.idempotency_key, lock=True)
     if action is None:
@@ -208,7 +209,7 @@ async def _execute(
     if not _cleared_for_auto(action, auto_cap_paise):
         raise ToolError(NOT_CLEARED)
 
-    stale = await lock_and_recount_refunds(session, action, params.customer_id, now=now)
+    stale = await _refund_count_changed(session, action, params.customer_id, now=now)
     if stale is not None:
         action.status = ActionStatus.FAILED.value
         result = _result(params, action.id, ActionStatus.FAILED, None, stale)
@@ -311,21 +312,27 @@ def _result(
     )
 
 
-async def lock_and_recount_refunds(
-    session: AsyncSession, action: Action, customer_id: uuid.UUID, *, now: datetime
-) -> str | None:
-    """Serialize refunds per customer, then check the score is still based on current facts.
+async def lock_customer(session: AsyncSession, customer_id: uuid.UUID) -> None:
+    """Serialize refunds and undos per customer. Every path that changes a payment calls this.
 
-    Takes a transaction-scoped advisory lock on the customer, held until the caller commits
-    or rolls back, so the refund and its audit row are committed before the next refund for
-    this customer recounts. Returns REFUND_COUNT_CHANGED when the customer now has more
-    recent refunds than the action was scored with (or no scored count is stored), else None.
-
-    Used by every path that executes a scored refund: automatic execution now, approval later.
+    Transaction-scoped advisory lock, held until the caller commits or rolls back, so one
+    change and its audit row are committed before the next one counts the customer's refunds.
+    LOCK ORDER, the same everywhere so that no two paths can deadlock: customer (this lock),
+    then the action row, then the payment row.
     """
     await session.execute(
         select(func.pg_advisory_xact_lock(func.hashtextextended(str(customer_id), 0)))
     )
+
+
+async def _refund_count_changed(
+    session: AsyncSession, action: Action, customer_id: uuid.UUID, *, now: datetime
+) -> str | None:
+    """For automatic execution, under lock_customer: is the score based on current facts?
+
+    REFUND_COUNT_CHANGED when the customer now has more recent refunds than the action was
+    scored with (or no scored count is stored), else None.
+    """
     scored = (action.risk_breakdown or {}).get(_SCORED_COUNT_KEY)
     current = await count_recent_refunds(session, customer_id, now=now)
     if not isinstance(scored, int) or current > scored:

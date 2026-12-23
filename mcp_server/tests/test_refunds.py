@@ -838,15 +838,9 @@ async def test_customer_lock_is_held_until_the_refund_commits(
     first, second = await _same_customer_cases(owner)
     await _cleared(writer, _params(first))
     await _cleared(writer, _params(second))
-    [first_action] = await _actions_for(owner, f"{first.run_id}:0")
 
     async with writer() as session_a:
-        assert (
-            await actions.lock_and_recount_refunds(
-                session_a, first_action, first.customer_id, now=ANCHOR
-            )
-            is None
-        )
+        await actions.lock_customer(session_a, first.customer_id)
         b = asyncio.create_task(_refund(writer, _params(second, dry_run=False)))
         await asyncio.sleep(0.5)
         assert not b.done(), "the second execution must wait for the customer lock"
@@ -864,3 +858,30 @@ async def test_customer_lock_is_held_until_the_refund_commits(
     result = await asyncio.wait_for(b, timeout=10)
     assert not result.ok and result.error == actions.REFUND_COUNT_CHANGED
     assert (await _payment(owner, second.payment_id)).refunded_amount_paise == 0
+
+
+async def _action_row_is_free(owner: Sessions, key: str) -> bool:
+    """Whether another transaction could lock the action row right now."""
+    async with owner() as session:
+        row = await session.scalar(
+            select(Action.id).where(Action.idempotency_key == key).with_for_update(skip_locked=True)
+        )
+        return row is not None
+
+
+async def test_execution_locks_the_customer_before_the_action(
+    owner: Sessions, writer: Sessions, case: PaymentCase
+) -> None:
+    """One lock order everywhere (customer, action, payment), so paths cannot deadlock."""
+    params = _params(case)
+    await _cleared(writer, params)
+
+    async with writer() as holder:
+        await actions.lock_customer(holder, case.customer_id)
+        waiting = asyncio.create_task(_refund(writer, _params(case, dry_run=False)))
+        await asyncio.sleep(0.3)
+        assert not waiting.done()
+        assert await _action_row_is_free(owner, params.idempotency_key)
+        await holder.commit()
+
+    assert (await asyncio.wait_for(waiting, timeout=10)).ok
