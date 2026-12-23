@@ -166,13 +166,18 @@ async def run_case(
 
 
 def tools_called(steps: list[dict[str, Any]]) -> list[str]:
-    """Tools the model asked for, in order. Failed calls and refused requests are marked."""
+    """Tools the model asked for, in order. Failed calls and refused requests are marked.
+
+    A proposal refused for its payment_id never reaches a review, so it is listed here.
+    """
     called: list[str] = []
     for step, following in zip(steps, [*steps[1:], {}], strict=False):
         if step["type"] == "tool_call":
             called.append(step["tool"] if following.get("ok") else f"{step['tool']} (failed)")
         elif step["type"] == "tool_rejected":
             called.append(f"{step['tool']} (rejected)")
+        elif step["type"] == "proposal_rejected":
+            called.append("proposal (rejected)")
     return called
 
 

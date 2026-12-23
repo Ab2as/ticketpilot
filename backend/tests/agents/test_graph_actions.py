@@ -21,6 +21,8 @@ from tests.agents.fakes import (
     triage_step,
 )
 
+pytestmark = pytest.mark.usefixtures("seen_ids_rule_off")
+
 CUSTOMER_ID = uuid.UUID("11111111-1111-4111-8111-111111111111")
 OTHER_CUSTOMER = "22222222-2222-4222-8222-222222222222"
 PAYMENT_ID = "33333333-3333-4333-8333-333333333333"

@@ -107,6 +107,7 @@ def test_reviewer_schema_is_built_from_the_parsers_model() -> None:
 # --- each node sends its own schema ---
 
 
+@pytest.mark.usefixtures("seen_ids_rule_off")
 async def test_each_agent_sends_its_own_schema() -> None:
     llm = FakeLLM(
         [triage_step(), propose_refund_step(PAYMENT_ID, 500), review_step()],

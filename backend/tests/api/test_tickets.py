@@ -263,6 +263,7 @@ class _RunRowCheckingTools(RefundTools):
         return await super().call(name, args)
 
 
+@pytest.mark.usefixtures("seen_ids_rule_off")
 async def test_agent_run_row_exists_before_any_write_action(
     api: Any, sessionmaker: async_sessionmaker[AsyncSession]
 ) -> None:
@@ -282,6 +283,7 @@ async def test_agent_run_row_exists_before_any_write_action(
     assert ticket.status == "resolved" and ticket.resolved_at is not None
 
 
+@pytest.mark.usefixtures("seen_ids_rule_off")
 async def test_refund_needing_approval_sets_ticket_awaiting_approval(
     api: Any, sessionmaker: async_sessionmaker[AsyncSession]
 ) -> None:
@@ -298,6 +300,7 @@ async def test_refund_needing_approval_sets_ticket_awaiting_approval(
     assert [a["dry_run"] for n, a in tools.calls if n == "issue_refund"] == [True]
 
 
+@pytest.mark.usefixtures("seen_ids_rule_off")
 async def test_blocked_refund_escalates_ticket(
     api: Any, sessionmaker: async_sessionmaker[AsyncSession]
 ) -> None:
@@ -415,6 +418,7 @@ async def test_failed_save_log_has_no_run_data(
     assert "needs_human" not in caplog.text
 
 
+@pytest.mark.usefixtures("seen_ids_rule_off")
 async def test_replay_leaves_out_a_reply_that_was_replaced(
     api: Any, sessionmaker: async_sessionmaker[AsyncSession]
 ) -> None:

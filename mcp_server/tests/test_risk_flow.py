@@ -21,7 +21,7 @@ from app.models.business import Order, Payment
 from app.models.enums import ActionStatus, PaymentStatus
 from app.models.support import Action, AgentRun, Ticket
 from seed.data import ANCHOR, DEMO_CUSTOMERS
-from tests.agents.fakes import FakeLLM, propose_refund_step, review_step, triage_step
+from tests.agents.fakes import FakeLLM, propose_refund_step, review_step, tool_step, triage_step
 from tests.db import migrate, seed, temporary_database
 from ticketpilot_mcp.db import create_read_only_engine, create_write_engine
 from ticketpilot_mcp.kb_search import FullTextKbSearcher
@@ -116,6 +116,7 @@ async def _run(
     llm = FakeLLM(
         [
             triage_step(category="billing_issue", needs_action=True),
+            tool_step("get_payments"),
             propose_refund_step(str(payment.id), amount_paise or payment.amount_paise),
             review_step(),
         ]

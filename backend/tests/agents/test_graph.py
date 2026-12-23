@@ -98,6 +98,7 @@ async def test_customer_id_from_llm_is_replaced_by_ticket_owner() -> None:
     assert tools.calls == [("get_customer", {"customer_id": str(CUSTOMER_ID)})]
 
 
+@pytest.mark.usefixtures("seen_ids_rule_off")
 async def test_tool_result_reaches_llm_marked_as_data() -> None:
     tools = FakeTools({"get_shipment": ToolResult(ok=True, data={"status": "delayed"})})
     order_id = str(uuid.uuid4())
@@ -151,6 +152,7 @@ async def test_unexpected_tool_args_are_rejected() -> None:
     assert tools.calls == []
 
 
+@pytest.mark.usefixtures("seen_ids_rule_off")
 async def test_tool_error_is_passed_back_to_llm() -> None:
     tools = FakeTools({"get_shipment": ToolResult(ok=False, error="Order not found")})
     llm = FakeLLM(

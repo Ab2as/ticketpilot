@@ -16,7 +16,7 @@ logger = logging.getLogger("ticketpilot.agent")
 # Longest description of what was wrong that goes into a retry message.
 MAX_PROBLEM_CHARS = 500
 _MAX_PROBLEMS = 3
-_MAX_FIELD_CHARS = 40
+_MAX_NAME_CHARS = 40
 
 _FENCE = re.compile(r"^\s*```[a-zA-Z]*\s*\n?(.*?)\n?\s*```\s*$", re.DOTALL)
 
@@ -40,22 +40,30 @@ def response_schema_for(model: type[BaseModel]) -> dict[str, Any]:
     return {**schema, "required": list(schema["properties"]), "additionalProperties": False}
 
 
-def _field_name(loc: tuple[int | str, ...]) -> str:
-    """The field's path. An unexpected field's name is the model's own text, so it is cleaned."""
-    parts = [re.sub(r"[^\w-]", "?", str(part))[:_MAX_FIELD_CHARS] for part in loc]
-    return ".".join(parts) or "answer"
+def clean_name(text: str) -> str:
+    """A tool or field name the model wrote, safe to repeat: one short word, no markup."""
+    return re.sub(r"[^\w-]", "?", text[:_MAX_NAME_CHARS])
+
+
+def describe_problems(exc: ValidationError) -> str:
+    """Which fields were wrong and what is allowed, capped and without the model's values."""
+    errors = exc.errors(include_url=False, include_input=False, include_context=False)
+    problems = [
+        f"{'.'.join(clean_name(str(part)) for part in e['loc']) or 'answer'}: {e['msg']}"
+        for e in errors[:_MAX_PROBLEMS]
+    ]
+    return "; ".join(problems)[:MAX_PROBLEM_CHARS]
 
 
 def invalid_answer_feedback(instruction: str, exc: ValueError) -> str:
     """The retry message: the instruction, then which fields were wrong and what is allowed."""
     if isinstance(exc, ValidationError):
-        errors = exc.errors(include_url=False, include_input=False, include_context=False)
-        problem = "; ".join(f"{_field_name(e['loc'])}: {e['msg']}" for e in errors[:_MAX_PROBLEMS])
+        problem = describe_problems(exc)
     elif isinstance(exc, json.JSONDecodeError):
         problem = f"not valid JSON: {exc.msg} at character {exc.pos}"
     else:
         return instruction
-    return f"{instruction}\nWhat was wrong: {problem[:MAX_PROBLEM_CHARS]}"
+    return f"{instruction}\nWhat was wrong: {problem}"
 
 
 async def complete_with_retries(
