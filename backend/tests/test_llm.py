@@ -1,4 +1,5 @@
 import json
+from typing import Any
 
 import httpx
 import pytest
@@ -59,6 +60,47 @@ async def test_ollama_complete_parses_response() -> None:
     assert result.model == "test-model"
     assert result.input_tokens == 3
     assert result.output_tokens == 2
+
+
+@pytest.mark.parametrize("schema", [None, {"type": "object", "properties": {}}])
+async def test_ollama_enforces_a_response_schema_with_format(schema: dict[str, Any] | None) -> None:
+    sent: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json={"model": "m", "message": {"content": "{}"}})
+
+    client = httpx.AsyncClient(
+        base_url="http://ollama.test", transport=httpx.MockTransport(handler)
+    )
+    provider = OllamaProvider(_settings(), client=client)
+
+    await provider.complete([ChatMessage(role="user", content="hi")], response_schema=schema)
+
+    assert sent[0].get("format") == schema
+    assert ("format" in sent[0]) is (schema is not None)
+
+
+async def test_ollama_that_rejects_the_schema_is_asked_again_without_it() -> None:
+    sent: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        if "format" in sent[-1]:
+            return httpx.Response(400, json={"error": "invalid format"})
+        return httpx.Response(200, json={"model": "m", "message": {"content": "{}"}})
+
+    client = httpx.AsyncClient(
+        base_url="http://ollama.test", transport=httpx.MockTransport(handler)
+    )
+    provider = OllamaProvider(_settings(), client=client)
+
+    result = await provider.complete(
+        [ChatMessage(role="user", content="hi")], response_schema={"type": "object"}
+    )
+
+    assert result.text == "{}"
+    assert ["format" in body for body in sent] == [True, False]
 
 
 async def test_ollama_aclose_closes_owned_client_only() -> None:

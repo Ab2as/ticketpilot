@@ -309,7 +309,7 @@ async def test_bad_review_twice_goes_to_human(bad: str) -> None:
 
     _assert_handed_over(result, tools, "reviewer_failed")
     assert len(llm.calls) == 4
-    assert llm.calls[3][-1].content == INVALID_REVIEW_FEEDBACK
+    assert llm.calls[3][-1].content.startswith(INVALID_REVIEW_FEEDBACK)
 
 
 @pytest.mark.parametrize(

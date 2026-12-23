@@ -5,9 +5,14 @@ customer_id, and never on its own to decide whether an action is allowed. It is 
 the resolver and a label on the ticket; risk gating for actions will use code rules later.
 """
 
-from pydantic import BaseModel, ConfigDict, StrictBool, ValidationError
+from pydantic import BaseModel, ConfigDict, StrictBool
 
-from app.agents.llm_calls import complete_with_retries, load_json_answer
+from app.agents.llm_calls import (
+    complete_with_retries,
+    invalid_answer_feedback,
+    load_json_answer,
+    response_schema_for,
+)
 from app.agents.prompts.resolver import ticket_message
 from app.agents.prompts.triage import INVALID_TRIAGE_FEEDBACK, SYSTEM_PROMPT
 from app.core.config import Settings
@@ -26,6 +31,9 @@ class _TriageOutput(BaseModel):
     category: TicketCategory
     priority: TicketPriority
     needs_action: StrictBool
+
+
+TRIAGE_SCHEMA = response_schema_for(_TriageOutput)
 
 
 class TriageResult(BaseModel):
@@ -62,7 +70,11 @@ async def run_triage(subject: str, body: str, *, llm: LLMProvider, settings: Set
     llm_calls = tokens_in = tokens_out = 0
     for attempt in range(MAX_TRIAGE_CORRECTIONS + 1):
         response = await complete_with_retries(
-            llm, messages, settings, model=settings.llm_model_triage
+            llm,
+            messages,
+            settings,
+            model=settings.llm_model_triage,
+            response_schema=TRIAGE_SCHEMA,
         )
         if response is None:
             break
@@ -71,12 +83,14 @@ async def run_triage(subject: str, body: str, *, llm: LLMProvider, settings: Set
         tokens_out += response.output_tokens or 0
         try:
             output = _TriageOutput.model_validate(load_json_answer(response.text))
-        except (ValueError, ValidationError):
+        except ValueError as exc:
             if attempt < MAX_TRIAGE_CORRECTIONS:
                 messages = [
                     *messages,
                     ChatMessage(role="assistant", content=response.text),
-                    ChatMessage(role="user", content=INVALID_TRIAGE_FEEDBACK),
+                    ChatMessage(
+                        role="user", content=invalid_answer_feedback(INVALID_TRIAGE_FEEDBACK, exc)
+                    ),
                 ]
             continue
         return TriageRun(
