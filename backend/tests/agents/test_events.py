@@ -55,3 +55,20 @@ def test_action_events_stream_without_tool_data_or_errors(event_type: str) -> No
     }
 
     assert public_event(event) == {"type": event_type, "tool": "issue_refund", "ok": False}
+
+
+def test_risk_event_streams_score_and_route_but_not_customer_details() -> None:
+    event = {
+        "type": "risk_scored",
+        "score": 45,
+        "route": "approval",
+        "route_reasons": ["score_needs_approval"],
+        "factors": [{"factor": "plan", "points": 0, "detail": "lifetime value 36999800 paise"}],
+    }
+
+    assert public_event(event) == {
+        "type": "risk_scored",
+        "score": 45,
+        "route": "approval",
+        "route_reasons": ["score_needs_approval"],
+    }

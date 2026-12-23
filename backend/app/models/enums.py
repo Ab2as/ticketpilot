@@ -69,6 +69,8 @@ class ActionStatus(StrEnum):
     EXECUTED = "executed"
     FAILED = "failed"
     UNDONE = "undone"
+    # Risk score too high to run or to ask approval for; handed to a person.
+    BLOCKED = "blocked"
 
 
 class ApprovalDecision(StrEnum):

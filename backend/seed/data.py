@@ -328,6 +328,10 @@ class _Builder:
                 self.ago(30, 60),
                 refunded_at=refunded_at,
             )
+        # One older, still refundable order, so a demo5 refund reaches risk scoring (high risk
+        # from the five recent refunds) instead of failing the dry run. Older than the returns,
+        # so the newest order is still a returned one.
+        self.add_order(demo["many_refunds"], OrderStatus.DELIVERED, self.ago(61, 90))
         self.add_order(
             demo["lost_package"],
             OrderStatus.SHIPPED,

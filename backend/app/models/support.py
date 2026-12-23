@@ -90,6 +90,8 @@ class Action(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
     dry_run_result: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     # NULL until the action is risk-scored.
     risk_score: Mapped[int | None] = mapped_column(SmallInteger)
+    # Factors and route behind risk_score (app/safety/risk.py RiskAssessment).
+    risk_breakdown: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     status: Mapped[str] = mapped_column(String(32), index=True)
     executed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     undone_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

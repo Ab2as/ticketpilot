@@ -79,7 +79,7 @@ async def test_missing_and_wrong_token_responses_are_identical(http_factory: Htt
 async def test_correct_token_reaches_the_tools(client: Client) -> None:
     tools = (await client.list_tools()).tools
 
-    assert len(tools) == 6  # 5 read tools + issue_refund
+    assert len(tools) == 7  # 5 read tools + issue_refund, record_risk
 
 
 async def test_tokens_never_appear_in_logs(

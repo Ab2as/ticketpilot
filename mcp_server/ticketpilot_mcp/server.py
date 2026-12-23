@@ -1,4 +1,4 @@
-"""The TicketPilot MCP server: 5 read tools and 1 write tool over the fake business backend.
+"""The TicketPilot MCP server: 5 read tools and 2 write tools over the fake business backend.
 
 Run it with `ticketpilot-mcp` (streamable HTTP on MCP_HOST:MCP_PORT, path /mcp). Every
 request needs `Authorization: Bearer <MCP_AUTH_TOKEN>`.
@@ -6,8 +6,9 @@ request needs `Authorization: Bearer <MCP_AUTH_TOKEN>`.
 Every tool is scoped to the customer_id it is given. The server cannot know who owns the
 ticket, so the agent graph must fill customer_id from the ticket, never from LLM output.
 
-The write tool (issue_refund) is for the agent graph only: the LLM can propose an action but
-never call a write tool. Its logic and its database engine live in ticketpilot_mcp/actions.py.
+The write tools (issue_refund, record_risk) are for the agent graph only: the LLM can propose
+an action but never call a write tool. Their logic and database engine live in
+ticketpilot_mcp/actions.py.
 """
 
 import json
@@ -17,18 +18,28 @@ import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime
+from typing import Annotated
 
 import uvicorn
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp_types import ToolAnnotations
+from pydantic import Field
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.types import ASGIApp
 
 from app.core.config import get_settings
 from ticketpilot_mcp import actions, repository
-from ticketpilot_mcp.actions import AmountPaise, IdempotencyKey, RefundReason, RefundResultOut
+from ticketpilot_mcp.actions import (
+    AmountPaise,
+    IdempotencyKey,
+    RecordRiskOut,
+    RefundReason,
+    RefundResultOut,
+    RiskBreakdownIn,
+    RiskRoute,
+)
 from ticketpilot_mcp.auth import AuthConfigError, BearerAuthMiddleware, require_auth_token
 from ticketpilot_mcp.clock import now as clock_now
 from ticketpilot_mcp.db import create_read_only_engine, create_write_engine
@@ -86,10 +97,12 @@ def build_server(
     *,
     write_sessionmaker: async_sessionmaker[AsyncSession],
     clock: Callable[[], datetime],
+    auto_refund_cap_paise: int,
 ) -> MCPServer:
     """clock gives "now" for time-window fields; main() passes the clock module's now().
 
     sessionmaker is read-only; write_sessionmaker is used by the write tools and nothing else.
+    auto_refund_cap_paise is the hard limit for refunds that run without approval.
     """
     server: MCPServer = MCPServer(
         "ticketpilot",
@@ -170,7 +183,40 @@ def build_server(
                     reason=reason,
                     dry_run=dry_run,
                 )
-                return await actions.issue_refund(session, params, now=clock())
+                return await actions.issue_refund(
+                    session, params, now=clock(), auto_cap_paise=auto_refund_cap_paise
+                )
+
+    @server.tool(annotations=WRITE)
+    async def record_risk(
+        customer_id: CustomerId,
+        run_id: uuid.UUID,
+        idempotency_key: IdempotencyKey,
+        risk_score: Annotated[int, Field(ge=0, le=100)],
+        risk_breakdown: RiskBreakdownIn,
+        route: RiskRoute,
+        refunds_last_30_days: Annotated[int, Field(ge=0)],
+    ) -> RecordRiskOut:
+        """Store the risk score and route of a proposed action (after its dry run).
+
+        approval holds it as pending_approval, blocked as blocked; only auto, with a score
+        below the approval threshold, lets issue_refund(dry_run=false) execute it.
+        refunds_last_30_days is the count the score used; execution refuses if it grew.
+        """
+        with _logged("record_risk"):
+            async with write_sessionmaker() as session:
+                params = actions.RecordRiskInput(
+                    customer_id=customer_id,
+                    run_id=run_id,
+                    idempotency_key=idempotency_key,
+                    risk_score=risk_score,
+                    risk_breakdown=risk_breakdown,
+                    route=route,
+                    refunds_last_30_days=refunds_last_30_days,
+                )
+                return await actions.record_risk(
+                    session, params, auto_cap_paise=auto_refund_cap_paise
+                )
 
     return server
 
@@ -200,6 +246,7 @@ def main() -> None:
         FullTextKbSearcher(),
         write_sessionmaker=async_sessionmaker(write_engine),
         clock=lambda: clock_now(settings),
+        auto_refund_cap_paise=settings.agent_auto_refund_cap_paise,
     )
     app = build_app(server, token, settings.mcp_allowed_hosts)
     # Uvicorn's access log has method, path and status only, never request headers.

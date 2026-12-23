@@ -55,25 +55,43 @@ async def _require_own_order(
         raise ToolError(ORDER_NOT_FOUND)
 
 
+async def count_recent_refunds(
+    session: AsyncSession, customer_id: uuid.UUID, *, now: datetime
+) -> int:
+    """Payments of the customer refunded in the 30 days before `now`, or at any later time.
+
+    The one definition of refunds_last_30_days: get_customer reports it, risk scoring uses
+    that number, and execution recounts with this function (ticketpilot_mcp/actions.py).
+    `now` is the MCP server's clock (REFERENCE_NOW can pin it in local/test/demo). There is
+    no upper bound, so a refund stamped later than a pinned clock still counts.
+    """
+    count = await session.scalar(
+        select(func.count(Payment.id))
+        .join(Order, Payment.order_id == Order.id)
+        .where(
+            Order.customer_id == customer_id,
+            Payment.refunded_amount_paise > 0,
+            Payment.refunded_at >= now - REFUND_WINDOW,
+        )
+    )
+    return int(count or 0)
+
+
 async def get_customer(
     session: AsyncSession, params: GetCustomerInput, *, now: datetime
 ) -> CustomerOut:
     customer = await require_customer(session, params.customer_id)
-    # `now` comes from the MCP server's clock, which REFERENCE_NOW can pin in local/test/demo.
-    # TODO(risk scoring): when risk scoring uses refunds in the last 30 days, it must decide
-    # which clock it uses (real time vs. this demo clock) rather than reuse this count blindly.
-    window_start = now - REFUND_WINDOW
-    count, total, recent = (
+    count, total = (
         await session.execute(
             select(
                 func.count(Payment.id),
                 func.coalesce(func.sum(Payment.refunded_amount_paise), 0),
-                func.count(Payment.id).filter(Payment.refunded_at >= window_start),
             )
             .join(Order, Payment.order_id == Order.id)
             .where(Order.customer_id == params.customer_id, Payment.refunded_amount_paise > 0)
         )
     ).one()
+    recent = await count_recent_refunds(session, params.customer_id, now=now)
     return CustomerOut(
         id=customer.id,
         name=customer.name,
