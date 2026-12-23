@@ -19,6 +19,8 @@ from app.models.support import AgentRun, Ticket
 from tests.agents.fakes import (
     FakeLLM,
     FakeTools,
+    RefundTools,
+    customer,
     propose_refund_step,
     reply_step,
     tool_step,
@@ -216,11 +218,11 @@ async def test_stream_unknown_ticket_is_404(
     assert response.status_code == 404
 
 
-class _RunRowCheckingTools(FakeTools):
+class _RunRowCheckingTools(RefundTools):
     """Records whether the agent_runs row named in an issue_refund call already exists."""
 
-    def __init__(self, sessionmaker: async_sessionmaker[AsyncSession]) -> None:
-        super().__init__()
+    def __init__(self, sessionmaker: async_sessionmaker[AsyncSession], **kwargs: Any) -> None:
+        super().__init__(**kwargs)
         self._sessionmaker = sessionmaker
         self.run_row_existed: list[bool] = []
 
@@ -229,8 +231,6 @@ class _RunRowCheckingTools(FakeTools):
             async with self._sessionmaker() as session:
                 run = await session.get(AgentRun, uuid.UUID(args["run_id"]))
             self.run_row_existed.append(run is not None)
-            self.calls.append((name, dict(args)))
-            return ToolResult(ok=True, data={"ok": True})
         return await super().call(name, args)
 
 
@@ -251,6 +251,38 @@ async def test_agent_run_row_exists_before_any_write_action(
     issue_calls = [args for name, args in tools.calls if name == "issue_refund"]
     assert {c["run_id"] for c in issue_calls} == {str(run.id)}
     assert run.graph_state["outcome"] == "replied"
+
+
+async def test_refund_needing_approval_sets_ticket_awaiting_approval(
+    api: Any, sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    llm = FakeLLM([triage_step(), propose_refund_step(str(uuid.uuid4()), 500)])
+    tools = RefundTools(profile=customer(plan="free", refunds_last_30_days=2))  # score 40
+    client = api(make_runner(sessionmaker, llm, tools_factory=fake_tools_factory(tools)))
+
+    response = await client.post("/tickets", json=NEW_TICKET)
+
+    ticket, run = await _load(sessionmaker, response.json()["ticket_id"])
+    assert ticket.status == "awaiting_approval"
+    assert run.graph_state["outcome"] == "awaiting_approval"
+    assert run.graph_state["reason"] == "risk_needs_approval"
+    assert [a["dry_run"] for n, a in tools.calls if n == "issue_refund"] == [True]
+
+
+async def test_blocked_refund_escalates_ticket(
+    api: Any, sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    llm = FakeLLM([triage_step(), propose_refund_step(str(uuid.uuid4()), 500)])
+    tools = RefundTools(
+        profile=customer(plan="free", refunds_last_30_days=5, lifetime_value_paise=0)
+    )
+    client = api(make_runner(sessionmaker, llm, tools_factory=fake_tools_factory(tools)))
+
+    response = await client.post("/tickets", json=NEW_TICKET)
+
+    ticket, run = await _load(sessionmaker, response.json()["ticket_id"])
+    assert ticket.status == "escalated"
+    assert run.graph_state["reason"] == "risk_blocked"
 
 
 async def test_unexpected_crash_still_saves_run_and_escalates(

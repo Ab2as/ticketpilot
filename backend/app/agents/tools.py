@@ -49,7 +49,7 @@ READ_TOOLS: dict[str, type[_ToolArgs]] = {
 }
 
 # Write tools on the MCP server. Only the graph calls them, never on the LLM's request.
-WRITE_TOOLS: frozenset[str] = frozenset({"issue_refund"})
+WRITE_TOOLS: frozenset[str] = frozenset({"issue_refund", "record_risk"})
 
 
 class ToolArgsError(ValueError):

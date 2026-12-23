@@ -29,6 +29,9 @@ def public_event(event: Event) -> Event:
             return public
         case "action_dry_run" | "action_executed" | "action_failed":
             return {k: v for k, v in event.items() if k not in ("data", "error")}
+        case "risk_scored":
+            # Factor details carry customer data (lifetime value, refund counts).
+            return {k: v for k, v in event.items() if k != "factors"}
         case "tool_call":
             args = {k: v for k, v in event.get("args", {}).items() if k != "customer_id"}
             return {**event, "args": args}

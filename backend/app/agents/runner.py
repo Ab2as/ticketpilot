@@ -209,8 +209,10 @@ class AgentRunner:
                 # Advisory labels for the queue; never used for authorization.
                 ticket.category = result.triage.category.value
                 ticket.priority = result.triage.priority.value
-            # A draft waits for a person to send it; a handover goes to the human queue.
-            ticket.status = (
-                TicketStatus.IN_PROGRESS if result.outcome == "replied" else TicketStatus.ESCALATED
-            )
+            # A draft waits for a person to send it; an action held by the risk gate waits for
+            # approval; a handover goes to the human queue.
+            ticket.status = {
+                "replied": TicketStatus.IN_PROGRESS,
+                "awaiting_approval": TicketStatus.AWAITING_APPROVAL,
+            }.get(result.outcome, TicketStatus.ESCALATED)
             await session.commit()

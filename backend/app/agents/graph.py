@@ -2,16 +2,20 @@ r"""The agent graph: triage -> read ticket -> read-only tools -> optional action
 
     triage -> start -> agent -> tools -> agent -> ... -> END
        \-> END (needs human) when triage failed and fell back
-                      agent -> act (dry run, then execute) -> agent
+                      agent -> act (dry run, risk score, then execute) -> agent
+                                \-> END (awaiting approval or handed over)
 
 Safety in code, not only in the prompt:
 - triage output is advisory only (see app/agents/triage.py): it is context for the resolver,
   never used for authorization, for customer_id or alone to allow an action;
 - only the read tools in READ_TOOLS can be called, with validated arguments;
 - the LLM can only propose a write action; the act node calls the write tool, first as a
-  dry run and then, only if that succeeded, for real. The idempotency key comes from run_id
-  and the action index, never from the LLM. At most MAX_ACTIONS_PER_RUN actions per run, and
-  refunds above agent_auto_refund_cap_paise go to a human;
+  dry run and, only if that succeeded, scores it (app/safety/risk.py, from tool results the
+  graph fetched itself, never triage or LLM claims) and records the score. Only route "auto"
+  executes; "approval" ends the run awaiting approval; "blocked" hands over. The idempotency
+  key comes from run_id and the action index, never from the LLM. At most
+  MAX_ACTIONS_PER_RUN actions per run; refunds above agent_auto_refund_cap_paise never run
+  automatically;
 - customer_id comes from the ticket record and is injected into every tool call;
 - a step limit, per-call timeouts and retries with backoff; any failure ends the run
   with a safe "needs human" result instead of a guess;
@@ -29,7 +33,13 @@ from langgraph.errors import GraphRecursionError
 from langgraph.graph import END, StateGraph
 from pydantic import BaseModel, ValidationError, model_validator
 
-from app.agents.actions import MAX_ACTIONS_PER_RUN, RefundProposal, refund_args
+from app.agents.actions import (
+    MAX_ACTIONS_PER_RUN,
+    RefundProposal,
+    record_risk_args,
+    refund_args,
+    risk_input,
+)
 from app.agents.llm_calls import complete_with_retries, load_json_answer
 from app.agents.mcp_client import ToolClient, ToolResult, ToolUnavailableError
 from app.agents.prompts.resolver import (
@@ -44,17 +54,22 @@ from app.agents.triage import TriageResult, run_triage
 from app.core.config import Settings
 from app.core.llm import ChatMessage, LLMProvider
 from app.safety.reply_checks import claims_action
+from app.safety.risk import RiskAssessment, assess
 
 NEEDS_HUMAN_REPLY = (
     "Thanks for reaching out. A member of our support team will look into this and get "
     "back to you soon."
+)
+AWAITING_APPROVAL_REPLY = (
+    "Thanks for reaching out. A member of our support team is reviewing your request and "
+    "will get back to you soon."
 )
 # Format or policy corrections the model gets per run before the run is handed to a human.
 MAX_CORRECTIONS = 1
 # Tool results are cut to this many characters before they go into the prompt.
 MAX_TOOL_RESULT_CHARS = 6000
 
-Outcome = Literal["replied", "needs_human"]
+Outcome = Literal["replied", "needs_human", "awaiting_approval"]
 EmitFn = Callable[[dict[str, Any]], Awaitable[None]]
 
 
@@ -155,6 +170,17 @@ def _build_graph(
             "next": "end",
             "outcome": "needs_human",
             "draft_reply": NEEDS_HUMAN_REPLY,
+            "reason": reason,
+        }
+
+    async def await_approval(state: _State) -> dict[str, Any]:
+        reason = "risk_needs_approval"
+        steps = await record(state, {"type": "awaiting_approval", "reason": reason})
+        return {
+            "steps": steps,
+            "next": "end",
+            "outcome": "awaiting_approval",
+            "draft_reply": AWAITING_APPROVAL_REPLY,
             "reason": reason,
         }
 
@@ -283,7 +309,7 @@ def _build_graph(
         return {"messages": [*state["messages"], message], "next": "agent"}
 
     async def act(state: _State) -> dict[str, Any]:
-        """Run one proposed action: dry run first, execute only if the dry run succeeded."""
+        """Run one proposed action: dry run, risk score and route, execute only if auto."""
         proposal = state["proposal"]
         if proposal is None:  # routing only sends here with a proposal
             return await needs_human(state, "internal_error")
@@ -293,8 +319,6 @@ def _build_graph(
         state = {**state, "steps": steps}
         if index >= MAX_ACTIONS_PER_RUN:
             return {**update, **(await needs_human(state, "action_limit"))}
-        if proposal.amount_paise > settings.agent_auto_refund_cap_paise:
-            return {**update, **(await needs_human(state, "above_auto_refund_cap"))}
 
         async def attempt(state: _State, dry_run: bool) -> tuple[_State, ToolResult | None]:
             """One call of the write tool, recorded as a step. None: tool unreachable."""
@@ -322,6 +346,31 @@ def _build_graph(
             event |= {"data": result.data} if result.ok else {"error": result.error}
             return {**state, "steps": await record(state, event)}, result
 
+        async def score(
+            state: _State, dry: ToolResult
+        ) -> tuple[_State, RiskAssessment | None, dict[str, Any] | None]:
+            """Score and record the action. A non-None third item ends the run."""
+            customer_id = str(ticket.customer_id)
+            profile = await call_with_retries("get_customer", {"customer_id": customer_id})
+            if profile is None:
+                return state, None, await needs_human(state, "tool_unavailable")
+            try:
+                inputs = risk_input(proposal, profile.data if profile.ok else None, dry.data)
+            except ValueError:
+                return state, None, await needs_human(state, "risk_inputs_unavailable")
+            assessment = assess(inputs, auto_cap_paise=settings.agent_auto_refund_cap_paise)
+            event = {"type": "risk_scored", **assessment.model_dump(mode="json")}
+            state = {**state, "steps": await record(state, event)}
+            args = record_risk_args(
+                assessment, customer_id=ticket.customer_id, run_id=run_id, index=index
+            )
+            recorded = await call_with_retries("record_risk", args)
+            if recorded is None:
+                return state, None, await needs_human(state, "tool_unavailable")
+            if not recorded.ok:
+                return state, None, await needs_human(state, "action_failed")
+            return state, assessment, None
+
         state, dry = await attempt(state, dry_run=True)
         if dry is None:
             return {**update, **(await needs_human(state, "tool_unavailable"))}
@@ -332,6 +381,14 @@ def _build_graph(
                 "steps": state["steps"],
                 **result_for_llm(state, proposal.action, dry),
             }
+
+        state, assessment, stop = await score(state, dry)
+        if stop is not None or assessment is None:
+            return {**update, **(stop or await needs_human(state, "internal_error"))}
+        if assessment.route == "blocked":
+            return {**update, **(await needs_human(state, "risk_blocked"))}
+        if assessment.route == "approval":
+            return {**update, **(await await_approval(state))}
 
         state, executed = await attempt(state, dry_run=False)
         if executed is None:

@@ -195,6 +195,59 @@ def test_0004_adds_mcp_roles_nullable_risk_score_and_rolls_back(empty_database_u
     assert not any(_run_sync(empty_database_url, _privileges).values())
 
 
+def _insert_blocked_action(conn: Connection) -> None:
+    """An actions row with status 'blocked'; needs a ticket and an agent run to point at."""
+    customer_id = conn.execute(
+        text(
+            "INSERT INTO customers (name, email, plan, lifetime_value_paise) "
+            "VALUES ('T', 't@example.com', 'basic', 0) RETURNING id"
+        )
+    ).scalar_one()
+    ticket_id = conn.execute(
+        text(
+            "INSERT INTO tickets (customer_id, subject, body, status) "
+            "VALUES (:c, 's', 'b', 'open') RETURNING id"
+        ),
+        {"c": customer_id},
+    ).scalar_one()
+    run_id = conn.execute(
+        text(
+            "INSERT INTO agent_runs (ticket_id, graph_state, steps, tokens_in, tokens_out, "
+            "cost_micro_usd, latency_ms) VALUES (:t, '{}', '[]', 0, 0, 0, 0) RETURNING id"
+        ),
+        {"t": ticket_id},
+    ).scalar_one()
+    conn.execute(
+        text(
+            "INSERT INTO actions (run_id, tool, idempotency_key, params, status, risk_score, "
+            "risk_breakdown) VALUES (:r, 'issue_refund', 'k', '{}', 'blocked', 90, '{}')"
+        ),
+        {"r": run_id},
+    )
+    conn.commit()
+
+
+def test_0005_adds_risk_breakdown_and_blocked_status_and_rolls_back(
+    empty_database_url: str,
+) -> None:
+    cfg = _alembic_config(empty_database_url)
+    command.upgrade(cfg, "0005")
+
+    assert _run_sync(empty_database_url, _action_columns)["risk_breakdown"]["nullable"] is True
+    _run_sync(empty_database_url, _insert_blocked_action)
+
+    command.downgrade(cfg, "0004")
+    columns = _run_sync(empty_database_url, _action_columns)
+    assert "risk_breakdown" not in columns
+    blocked = _run_sync(
+        empty_database_url,
+        lambda conn: conn.execute(
+            text("SELECT count(*) FROM actions WHERE status = 'blocked'")
+        ).scalar_one(),
+    )
+    assert blocked == 0  # downgrade maps 'blocked' to 'rejected' so the old constraint holds
+
+
 def test_negative_order_amount_is_rejected(empty_database_url: str) -> None:
     command.upgrade(_alembic_config(empty_database_url), "head")
 

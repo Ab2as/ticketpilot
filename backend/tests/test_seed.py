@@ -99,6 +99,22 @@ def test_many_refunds_demo_has_five_refunds_in_last_30_days() -> None:
     assert all(ANCHOR - timedelta(days=30) <= at <= ANCHOR for at in refunded_at)
 
 
+def test_many_refunds_demo_has_one_refundable_payment() -> None:
+    """So a demo5 refund reaches risk scoring instead of failing the dry run."""
+    data = build_dataset()
+    demo_id = next(d.id for d in DEMO_CUSTOMERS if d.key == "many_refunds")
+    order_ids = {o["id"] for o in data.orders if o["customer_id"] == demo_id}
+    refundable = [
+        p
+        for p in data.payments
+        if p["order_id"] in order_ids
+        and p["status"] == "succeeded"
+        and p["refunded_amount_paise"] == 0
+    ]
+
+    assert len(refundable) == 1
+
+
 # --- Database tests ---
 
 

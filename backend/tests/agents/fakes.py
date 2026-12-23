@@ -86,3 +86,56 @@ class FakeTools:
 
 def always_failing_llm(times: int) -> FakeLLM:
     return FakeLLM([LLMError("boom") for _ in range(times)])
+
+
+def customer(
+    plan: str = "pro", lifetime_value_paise: int = 10_000_000, refunds_last_30_days: int = 0
+) -> ToolResult:
+    """A get_customer result; the default profile scores low risk."""
+    return ToolResult(
+        ok=True,
+        data={
+            "id": "11111111-1111-4111-8111-111111111111",
+            "name": "Test",
+            "email": "t@example.com",
+            "plan": plan,
+            "lifetime_value_paise": lifetime_value_paise,
+            "created_at": "2026-01-01T00:00:00Z",
+            "refund_history": {
+                "refunded_payments_count": refunds_last_30_days,
+                "total_refunded_paise": 0,
+                "refunds_last_30_days": refunds_last_30_days,
+            },
+        },
+    )
+
+
+class RefundTools(FakeTools):
+    """Write tools and get_customer for the act node. down: issue_refund is unreachable."""
+
+    def __init__(
+        self,
+        dry_run: ToolResult | None = None,
+        execute: ToolResult | None = None,
+        down: bool = False,
+        profile: ToolResult | str | None = None,
+        record: ToolResult | None = None,
+    ) -> None:
+        super().__init__({"get_customer": profile or customer()})
+        self._dry = dry_run or ToolResult(
+            ok=True, data={"ok": True, "status": "proposed", "previously_refunded_paise": 0}
+        )
+        self._exec = execute or ToolResult(ok=True, data={"ok": True, "status": "executed"})
+        self._record = record
+        self._down = down
+
+    async def call(self, name: str, args: dict[str, Any]) -> ToolResult:
+        if name == "record_risk":
+            self.calls.append((name, dict(args)))
+            return self._record or ToolResult(ok=True, data={"status": "proposed"})
+        if name != "issue_refund":
+            return await super().call(name, args)
+        self.calls.append((name, dict(args)))
+        if self._down:
+            raise ToolUnavailableError("connection refused")
+        return self._dry if args["dry_run"] else self._exec

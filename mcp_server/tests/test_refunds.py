@@ -1,4 +1,6 @@
-"""issue_refund: dry run, idempotency, audit log and the refund rules, against a real database.
+"""issue_refund and record_risk: dry run, risk gate, idempotency, audit log and the refund rules.
+
+Run against a real database.
 
 These tests write, so they use their own seeded database instead of the shared read-only one.
 """
@@ -27,12 +29,18 @@ from app.models.support import Action, AgentRun, Ticket
 from seed.data import ANCHOR
 from tests.db import migrate, seed, temporary_database
 from ticketpilot_mcp import actions
-from ticketpilot_mcp.actions import IssueRefundInput, RefundResultOut
+from ticketpilot_mcp.actions import (
+    IssueRefundInput,
+    RecordRiskInput,
+    RecordRiskOut,
+    RefundResultOut,
+)
 from ticketpilot_mcp.db import create_read_only_engine, create_write_engine
 
 pytestmark = pytest.mark.anyio
 
 Sessions = async_sessionmaker[AsyncSession]
+NO_CAP = 10**12  # most tests are about other rules; the cap tests pass CAP
 
 
 @pytest.fixture(scope="module")
@@ -131,9 +139,38 @@ def _params(case: PaymentCase, **overrides: Any) -> IssueRefundInput:
     return IssueRefundInput(**(fields | overrides))
 
 
-async def _refund(writer: Sessions, params: IssueRefundInput) -> RefundResultOut:
+async def _refund(writer: Sessions, params: IssueRefundInput, cap: int = NO_CAP) -> RefundResultOut:
     async with writer() as session:
-        return await actions.issue_refund(session, params, now=ANCHOR)
+        return await actions.issue_refund(session, params, now=ANCHOR, auto_cap_paise=cap)
+
+
+async def _record_risk(
+    writer: Sessions,
+    params: IssueRefundInput,
+    route: str = "auto",
+    score: int = 20,
+    cap: int = NO_CAP,
+    **overrides: Any,
+) -> RecordRiskOut:
+    fields: dict[str, Any] = {
+        "customer_id": params.customer_id,
+        "run_id": params.run_id,
+        "idempotency_key": params.idempotency_key,
+        "risk_score": score,
+        "risk_breakdown": {"factors": [{"factor": "amount", "points": score}]},
+        "route": route,
+    }
+    async with writer() as session:
+        return await actions.record_risk(
+            session, RecordRiskInput(**(fields | overrides)), auto_cap_paise=cap
+        )
+
+
+async def _cleared(writer: Sessions, params: IssueRefundInput) -> RefundResultOut:
+    """Dry run, then score it low risk so it may run automatically."""
+    result = await _refund(writer, params)
+    await _record_risk(writer, params)
+    return result
 
 
 async def _payment(owner: Sessions, payment_id: uuid.UUID) -> Payment:
@@ -211,7 +248,7 @@ async def test_invalid_dry_run_is_recorded_as_failed(
 async def test_execute_refunds_and_stores_undo_payload(
     owner: Sessions, writer: Sessions, case: PaymentCase
 ) -> None:
-    await _refund(writer, _params(case))
+    await _cleared(writer, _params(case))
 
     result = await _refund(writer, _params(case, dry_run=False))
 
@@ -235,7 +272,7 @@ async def test_execute_refunds_and_stores_undo_payload(
 async def test_full_refund_marks_payment_refunded(
     owner: Sessions, writer: Sessions, case: PaymentCase
 ) -> None:
-    await _refund(writer, _params(case, amount_paise=case.amount_paise))
+    await _cleared(writer, _params(case, amount_paise=case.amount_paise))
     await _refund(writer, _params(case, amount_paise=case.amount_paise, dry_run=False))
 
     payment = await _payment(owner, case.payment_id)
@@ -246,7 +283,7 @@ async def test_full_refund_marks_payment_refunded(
 async def test_same_idempotency_key_twice_refunds_once(
     owner: Sessions, writer: Sessions, case: PaymentCase
 ) -> None:
-    await _refund(writer, _params(case))
+    await _cleared(writer, _params(case))
     first = await _refund(writer, _params(case, dry_run=False))
 
     second = await _refund(writer, _params(case, dry_run=False))
@@ -261,7 +298,7 @@ async def test_same_idempotency_key_twice_refunds_once(
 async def test_concurrent_executes_with_same_key_refund_once(
     owner: Sessions, writer: Sessions, case: PaymentCase
 ) -> None:
-    await _refund(writer, _params(case))
+    await _cleared(writer, _params(case))
 
     results = await asyncio.gather(
         *(_refund(writer, _params(case, dry_run=False)) for _ in range(3))
@@ -335,7 +372,7 @@ async def test_same_key_from_another_run_is_rejected(
 async def test_execute_revalidates_after_payment_changed(
     owner: Sessions, writer: Sessions, case: PaymentCase
 ) -> None:
-    await _refund(writer, _params(case, amount_paise=case.amount_paise))
+    await _cleared(writer, _params(case, amount_paise=case.amount_paise))
     async with owner() as session:  # refunded elsewhere between dry run and execute
         await session.execute(
             update(Payment)
@@ -352,6 +389,143 @@ async def test_execute_revalidates_after_payment_changed(
     assert (await _payment(owner, case.payment_id)).refunded_amount_paise == 100
 
 
+# --- risk gate -------------------------------------------------------------------------------
+
+
+async def test_dry_run_reports_what_was_already_refunded(
+    writer: Sessions, case: PaymentCase
+) -> None:
+    fresh = await _refund(writer, _params(case))
+    await _record_risk(writer, _params(case))
+    await _refund(writer, _params(case, dry_run=False))
+
+    second = await _refund(writer, _params(case, idempotency_key=f"{case.run_id}:1"))
+
+    assert fresh.previously_refunded_paise == 0
+    assert second.previously_refunded_paise == 500
+
+
+async def test_record_risk_stores_score_and_breakdown(
+    owner: Sessions, writer: Sessions, case: PaymentCase
+) -> None:
+    params = _params(case)
+    await _refund(writer, params)
+
+    result = await _record_risk(writer, params, route="auto", score=20)
+
+    [row] = await _actions_for(owner, params.idempotency_key)
+    assert result.status == ActionStatus.PROPOSED  # auto: still waiting to execute
+    assert row.risk_score == 20
+    assert row.risk_breakdown == {
+        "factors": [{"factor": "amount", "points": 20}],
+        "route": "auto",
+    }
+    assert (await _payment(owner, case.payment_id)).refunded_amount_paise == 0
+
+
+@pytest.mark.parametrize(
+    ("route", "score", "status"),
+    [("approval", 45, ActionStatus.PENDING_APPROVAL), ("blocked", 80, ActionStatus.BLOCKED)],
+)
+async def test_held_actions_get_their_status_and_cannot_execute(
+    owner: Sessions,
+    writer: Sessions,
+    case: PaymentCase,
+    route: str,
+    score: int,
+    status: ActionStatus,
+) -> None:
+    params = _params(case)
+    await _refund(writer, params)
+
+    await _record_risk(writer, params, route=route, score=score)
+
+    [row] = await _actions_for(owner, params.idempotency_key)
+    assert row.status == status
+    with pytest.raises(ToolError, match="not cleared"):
+        await _refund(writer, _params(case, dry_run=False))
+    assert (await _payment(owner, case.payment_id)).refunded_amount_paise == 0
+
+
+async def test_unscored_action_cannot_execute(
+    owner: Sessions, writer: Sessions, case: PaymentCase
+) -> None:
+    await _refund(writer, _params(case))
+
+    with pytest.raises(ToolError, match="not cleared"):
+        await _refund(writer, _params(case, dry_run=False))
+
+    assert (await _payment(owner, case.payment_id)).refunded_amount_paise == 0
+
+
+async def test_auto_route_above_the_cap_is_rejected(writer: Sessions, case: PaymentCase) -> None:
+    params = _params(case)  # 500 paise
+    await _refund(writer, params)
+
+    with pytest.raises(ToolError, match="cap"):
+        await _record_risk(writer, params, route="auto", score=10, cap=499)
+    await _record_risk(writer, params, route="approval", score=10, cap=499)  # allowed
+
+
+async def test_execute_above_the_cap_is_refused_even_if_scored_auto(
+    owner: Sessions, writer: Sessions, case: PaymentCase
+) -> None:
+    params = _params(case)  # 500 paise, scored auto under a generous cap...
+    await _cleared(writer, params)
+
+    with pytest.raises(ToolError, match="not cleared"):  # ...then executed under a lower one
+        await _refund(writer, _params(case, dry_run=False), cap=499)
+
+    assert (await _payment(owner, case.payment_id)).refunded_amount_paise == 0
+
+
+async def test_auto_route_with_a_score_that_needs_approval_is_rejected(
+    writer: Sessions, case: PaymentCase
+) -> None:
+    params = _params(case)
+    await _refund(writer, params)
+
+    with pytest.raises(ToolError, match="auto"):
+        await _record_risk(writer, params, route="auto", score=30)
+
+
+@pytest.mark.parametrize("field", ["run_id", "customer_id"])
+async def test_record_risk_for_another_run_or_customer_is_rejected(
+    writer: Sessions, case: PaymentCase, field: str
+) -> None:
+    params = _params(case)
+    await _refund(writer, params)
+
+    with pytest.raises(ToolError, match="no proposed action"):
+        await _record_risk(writer, params, **{field: uuid.uuid4()})
+
+
+async def test_record_risk_on_unknown_key_or_failed_dry_run_is_rejected(
+    writer: Sessions, case: PaymentCase
+) -> None:
+    failed = _params(case, amount_paise=case.amount_paise + 1)
+    await _refund(writer, failed)
+
+    with pytest.raises(ToolError, match="no proposed action"):
+        await _record_risk(writer, _params(case, idempotency_key="unknown"))
+    with pytest.raises(ToolError, match="already scored or not waiting"):
+        await _record_risk(writer, failed)
+
+
+async def test_record_risk_retry_with_same_values_is_a_replay(
+    writer: Sessions, case: PaymentCase
+) -> None:
+    params = _params(case)
+    await _refund(writer, params)
+    first = await _record_risk(writer, params, route="approval", score=45)
+
+    second = await _record_risk(writer, params, route="approval", score=45)
+
+    assert second == first
+    with pytest.raises(ToolError, match="already scored or not waiting"):
+        await _record_risk(writer, params, route="auto", score=10)
+
+
 # --- refund rules ----------------------------------------------------------------------------
 
 
@@ -364,7 +538,7 @@ async def test_over_refund_is_rejected(writer: Sessions, case: PaymentCase) -> N
 async def test_over_refund_after_partial_refund_is_rejected(
     writer: Sessions, case: PaymentCase
 ) -> None:
-    await _refund(writer, _params(case))
+    await _cleared(writer, _params(case))
     await _refund(writer, _params(case, dry_run=False))
     rest = case.amount_paise - 500
 
@@ -379,7 +553,7 @@ async def test_fully_refunded_payment_cannot_be_refunded_again(
     writer: Sessions, case: PaymentCase
 ) -> None:
     full = case.amount_paise
-    await _refund(writer, _params(case, amount_paise=full))
+    await _cleared(writer, _params(case, amount_paise=full))
     await _refund(writer, _params(case, amount_paise=full, dry_run=False))
 
     result = await _refund(

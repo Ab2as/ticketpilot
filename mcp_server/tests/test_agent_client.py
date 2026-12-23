@@ -56,6 +56,7 @@ async def compose_app(
         FullTextKbSearcher(),
         write_sessionmaker=async_sessionmaker(write_engine),
         clock=lambda: ANCHOR,
+        auto_refund_cap_paise=200_000,
     )
     app = build_app(server, auth_token, allowed_hosts=compose_allowed_hosts())
     async with server.session_manager.run():

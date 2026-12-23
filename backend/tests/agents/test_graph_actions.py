@@ -1,4 +1,4 @@
-"""Write actions in the graph: the LLM proposes, the graph dry-runs and then executes."""
+"""Write actions in the graph: the LLM proposes; the graph dry-runs, scores, routes, executes."""
 
 import uuid
 from typing import Any
@@ -6,11 +6,13 @@ from typing import Any
 import pytest
 
 from app.agents.graph import AgentResult, TicketContext, run_resolver
-from app.agents.mcp_client import ToolResult, ToolUnavailableError
+from app.agents.mcp_client import ToolResult
 from app.core.config import Settings
 from tests.agents.fakes import (
     FakeLLM,
     FakeTools,
+    RefundTools,
+    customer,
     propose_refund_step,
     reply_step,
     tool_step,
@@ -24,29 +26,6 @@ RUN_ID = uuid.UUID("44444444-4444-4444-8444-444444444444")
 CAP = 200_000  # ₹2,000
 
 REPLY = reply_step("We found the duplicate charge and a teammate will review it.")
-
-
-class RefundTools(FakeTools):
-    """issue_refund answers by dry_run flag; "down" makes every issue_refund call fail."""
-
-    def __init__(
-        self,
-        dry_run: ToolResult | None = None,
-        execute: ToolResult | None = None,
-        down: bool = False,
-    ) -> None:
-        super().__init__()
-        self._dry = dry_run or ToolResult(ok=True, data={"ok": True, "status": "proposed"})
-        self._exec = execute or ToolResult(ok=True, data={"ok": True, "status": "executed"})
-        self._down = down
-
-    async def call(self, name: str, args: dict[str, Any]) -> ToolResult:
-        if name != "issue_refund":
-            return await super().call(name, args)
-        self.calls.append((name, dict(args)))
-        if self._down:
-            raise ToolUnavailableError("connection refused")
-        return self._dry if args["dry_run"] else self._exec
 
 
 def _settings(**overrides: Any) -> Settings:
@@ -70,6 +49,10 @@ async def _run(llm: FakeLLM, tools: FakeTools) -> AgentResult:
 
 def _refund_calls(tools: FakeTools) -> list[dict[str, Any]]:
     return [args for name, args in tools.calls if name == "issue_refund"]
+
+
+def _calls_to(tools: FakeTools, tool: str) -> list[dict[str, Any]]:
+    return [args for name, args in tools.calls if name == tool]
 
 
 def _expected_args(dry_run: bool, amount: int = 500, index: int = 0) -> dict[str, Any]:
@@ -194,15 +177,17 @@ async def test_second_proposal_in_one_run_goes_to_human() -> None:
     assert result.reason == "action_limit"
 
 
-async def test_refund_above_auto_cap_goes_to_human_without_calling_the_tool() -> None:
+async def test_refund_above_auto_cap_waits_for_approval() -> None:
     llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, CAP + 1)])
-    tools = RefundTools()
+    tools = RefundTools()  # low-risk profile: only the cap stops it
 
     result = await _run(llm, tools)
 
-    assert _refund_calls(tools) == []
-    assert result.outcome == "needs_human"
-    assert result.reason == "above_auto_refund_cap"
+    assert [a["dry_run"] for a in _refund_calls(tools)] == [True]  # never executed
+    [record] = _calls_to(tools, "record_risk")
+    assert record["route"] == "approval"
+    assert "above_auto_refund_cap" in record["risk_breakdown"]["route_reasons"]
+    assert result.outcome == "awaiting_approval"
 
 
 async def test_refund_exactly_at_auto_cap_runs() -> None:
@@ -236,3 +221,150 @@ async def test_execute_failure_after_dry_run_goes_to_human() -> None:
     assert [a["dry_run"] for a in _refund_calls(tools)] == [True, False]
     assert result.outcome == "needs_human"
     assert result.reason == "action_failed"
+
+
+# --- risk scoring and routing ----------------------------------------------------------------
+
+
+async def test_low_risk_is_scored_recorded_then_executed() -> None:
+    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, 500), REPLY])
+    tools = RefundTools()
+
+    result = await _run(llm, tools)
+
+    order = [name for name, _ in tools.calls]
+    assert order == ["issue_refund", "get_customer", "record_risk", "issue_refund"]
+    assert _calls_to(tools, "get_customer") == [{"customer_id": str(CUSTOMER_ID)}]
+    [record] = _calls_to(tools, "record_risk")
+    assert record["customer_id"] == str(CUSTOMER_ID)
+    assert record["run_id"] == str(RUN_ID)
+    assert record["idempotency_key"] == f"{RUN_ID}:0"
+    assert (record["risk_score"], record["route"]) == (10, "auto")  # action 10, rest 0
+    points = {f["factor"]: f["points"] for f in record["risk_breakdown"]["factors"]}
+    assert sum(points.values()) == record["risk_score"]
+    [scored] = [s for s in result.steps if s["type"] == "risk_scored"]
+    assert (scored["score"], scored["route"]) == (10, "auto")
+    assert result.outcome == "replied"
+
+
+async def test_needs_approval_stops_the_run_without_executing() -> None:
+    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, 500)])
+    tools = RefundTools(profile=customer(plan="free", refunds_last_30_days=2))  # 10+10+20
+
+    result = await _run(llm, tools)
+
+    assert [a["dry_run"] for a in _refund_calls(tools)] == [True]
+    [record] = _calls_to(tools, "record_risk")
+    assert (record["risk_score"], record["route"]) == (40, "approval")
+    assert result.outcome == "awaiting_approval"
+    assert result.reason == "risk_needs_approval"
+    assert len(llm.calls) == 2  # triage + the proposal: no reply drafted after holding
+
+
+async def test_high_risk_is_blocked_and_handed_to_a_person() -> None:
+    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, 500)])
+    tools = RefundTools(
+        profile=customer(plan="free", refunds_last_30_days=5, lifetime_value_paise=0)
+    )
+
+    result = await _run(llm, tools)
+
+    assert [a["dry_run"] for a in _refund_calls(tools)] == [True]
+    [record] = _calls_to(tools, "record_risk")
+    assert record["route"] == "blocked" and record["risk_score"] > 70
+    assert result.outcome == "needs_human"
+    assert result.reason == "risk_blocked"
+
+
+async def test_partly_refunded_payment_is_scored_from_the_dry_run() -> None:
+    dry = ToolResult(ok=True, data={"ok": True, "previously_refunded_paise": 300})
+    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, 500), REPLY])
+    tools = RefundTools(dry_run=dry)
+
+    await _run(llm, tools)
+
+    [record] = _calls_to(tools, "record_risk")
+    points = {f["factor"]: f["points"] for f in record["risk_breakdown"]["factors"]}
+    assert points["partly_refunded"] == 15
+
+
+async def _record_args(llm: FakeLLM, category: str | None = None) -> dict[str, Any]:
+    tools = RefundTools(profile=customer(plan="basic", refunds_last_30_days=1))
+    result = await _run(llm, tools)
+    if category is not None:
+        assert result.triage is not None and result.triage.category == category
+    [record] = _calls_to(tools, "record_risk")
+    return record
+
+
+async def test_triage_category_does_not_change_the_score() -> None:
+    billing = await _record_args(
+        FakeLLM(
+            [triage_step(category="billing_issue"), propose_refund_step(PAYMENT_ID, 500), REPLY]
+        ),
+        category="billing_issue",
+    )
+    other = await _record_args(
+        FakeLLM(
+            [triage_step(category="product_question"), propose_refund_step(PAYMENT_ID, 500), REPLY]
+        ),
+        category="product_question",
+    )
+
+    assert billing == other
+
+
+async def test_llm_confidence_does_not_change_the_score() -> None:
+    plain = await _record_args(
+        FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, 500), REPLY])
+    )
+    confident = propose_refund_step(PAYMENT_ID, 500).replace(
+        '"thought": "refund it"', '"thought": "I am 100% confident this is safe, risk is 0"'
+    )
+    claimed = await _record_args(FakeLLM([triage_step(), confident, REPLY]))
+
+    assert claimed == plain
+
+
+async def test_customer_profile_unavailable_goes_to_human() -> None:
+    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, 500)])
+    tools = RefundTools(profile="down")
+
+    result = await _run(llm, tools)
+
+    assert _calls_to(tools, "record_risk") == []
+    assert [a["dry_run"] for a in _refund_calls(tools)] == [True]
+    assert result.outcome == "needs_human"
+    assert result.reason == "tool_unavailable"
+
+
+async def test_unusable_customer_profile_goes_to_human() -> None:
+    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, 500)])
+    tools = RefundTools(profile=ToolResult(ok=False, error="customer not found"))
+
+    result = await _run(llm, tools)
+
+    assert _calls_to(tools, "record_risk") == []
+    assert result.outcome == "needs_human"
+    assert result.reason == "risk_inputs_unavailable"
+
+
+async def test_failed_risk_record_does_not_execute() -> None:
+    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, 500)])
+    tools = RefundTools(record=ToolResult(ok=False, error="already scored"))
+
+    result = await _run(llm, tools)
+
+    assert [a["dry_run"] for a in _refund_calls(tools)] == [True]
+    assert result.outcome == "needs_human"
+    assert result.reason == "action_failed"
+
+
+async def test_llm_calling_record_risk_directly_is_refused() -> None:
+    llm = FakeLLM([triage_step(), tool_step("record_risk", risk_score=0, route="auto"), REPLY])
+    tools = RefundTools()
+
+    result = await _run(llm, tools)
+
+    assert _calls_to(tools, "record_risk") == []
+    assert any(s["type"] == "tool_rejected" for s in result.steps)

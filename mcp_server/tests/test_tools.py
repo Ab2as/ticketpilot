@@ -58,7 +58,7 @@ async def first_order_id(client: Client, customer: DemoCustomer) -> str:
 
 
 READ_TOOLS = {"get_customer", "get_orders", "get_payments", "get_shipment", "search_kb"}
-WRITE_TOOLS = {"issue_refund"}
+WRITE_TOOLS = {"issue_refund", "record_risk"}
 
 
 async def test_exactly_the_read_and_write_tools_are_listed(client: Client) -> None:
@@ -79,7 +79,7 @@ async def test_write_tools_are_marked_destructive_and_idempotent(client: Client)
         assert annotations is not None
         assert annotations.destructive_hint is True
         assert annotations.idempotent_hint is True
-        assert {"idempotency_key", "run_id", "dry_run"} <= set(tools[name].input_schema["required"])
+        assert {"idempotency_key", "run_id"} <= set(tools[name].input_schema["required"])
 
 
 async def test_issue_refund_rejects_non_positive_amount(client: Client) -> None:
@@ -250,8 +250,12 @@ async def test_get_payments_shows_refunds_in_paise(
     data = await call_ok(client, "get_payments", customer_id=str(customer.id))
 
     assert {p["id"] for p in data["payments"]} == set(expected)
+    # Five refunded returns plus one still refundable order (the risk-scoring demo).
+    assert sorted(p["status"] for p in data["payments"]) == sorted(
+        [PaymentStatus.REFUNDED.value] * 5 + [PaymentStatus.SUCCEEDED.value]
+    )
     for p in data["payments"]:
-        assert p["status"] == PaymentStatus.REFUNDED.value
+        assert p["status"] == expected[p["id"]]["status"]
         assert p["refunded_amount_paise"] == expected[p["id"]]["refunded_amount_paise"]
         assert p["amount_paise"] == expected[p["id"]]["amount_paise"]
         assert p["possible_duplicate"] is False

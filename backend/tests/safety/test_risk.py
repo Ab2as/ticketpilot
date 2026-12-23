@@ -1,0 +1,158 @@
+"""Risk scoring and routing: pure code, no LLM, no database."""
+
+from datetime import timedelta
+from typing import Any
+
+import pytest
+from pydantic import ValidationError
+
+from app.models.enums import CustomerPlan, PaymentStatus
+from app.safety import risk_config
+from app.safety.risk import RiskInput, assess, route_action, score_action
+from seed.data import ANCHOR, DEMO_CUSTOMERS, build_dataset
+
+CAP = 200_000  # ₹2,000
+DATASET = build_dataset()
+
+
+def _demo_input(key: str) -> RiskInput:
+    """A refund of the demo customer's one refundable payment, with their seeded profile."""
+    demo = next(d for d in DEMO_CUSTOMERS if d.key == key)
+    customer = next(c for c in DATASET.customers if c["id"] == demo.id)
+    order_ids = {o["id"] for o in DATASET.orders if o["customer_id"] == demo.id}
+    payments = [p for p in DATASET.payments if p["order_id"] in order_ids]
+    window_start = ANCHOR - timedelta(days=30)
+    recent = sum(1 for p in payments if p["refunded_at"] and p["refunded_at"] >= window_start)
+    payment = next(p for p in payments if p["status"] == PaymentStatus.SUCCEEDED.value)
+    return RiskInput(
+        action="issue_refund",
+        amount_paise=payment["amount_paise"],
+        refunds_last_30_days=recent,
+        plan=CustomerPlan(customer["plan"]),
+        lifetime_value_paise=customer["lifetime_value_paise"],
+        previously_refunded_paise=payment["refunded_amount_paise"],
+    )
+
+
+def _input(**overrides: Any) -> RiskInput:
+    fields: dict[str, Any] = {
+        "action": "issue_refund",
+        "amount_paise": 50_000,
+        "refunds_last_30_days": 0,
+        "plan": CustomerPlan.PRO,
+        "lifetime_value_paise": 1_000_000,
+        "previously_refunded_paise": 0,
+    }
+    return RiskInput(**(fields | overrides))
+
+
+@pytest.mark.parametrize(
+    ("key", "score", "route"),
+    [
+        ("duplicate_charge", 20, "auto"),  # demo1: ₹1,799, basic, no recent refunds
+        ("many_refunds", 80, "blocked"),  # demo5: five refunds in the last 30 days
+        ("high_value_refund", 45, "approval"),  # demo8: ₹3,69,998, also over the cap
+    ],
+)
+def test_demo_customers(key: str, score: int, route: str) -> None:
+    result = assess(_demo_input(key), auto_cap_paise=CAP)
+
+    assert (result.score, result.route) == (score, route)
+
+
+def test_breakdown_points_add_up_to_the_score() -> None:
+    result = assess(_demo_input("many_refunds"), auto_cap_paise=CAP)
+
+    assert sum(f.points for f in result.factors) == result.score
+    assert {f.factor: f.points for f in result.factors} == {
+        "action_type": 10,
+        "amount": 15,
+        "refunds_last_30_days": 50,
+        "plan": 5,
+        "amount_above_lifetime_value": 0,
+        "partly_refunded": 0,
+    }
+
+
+def test_score_is_clamped_to_100() -> None:
+    risky = _input(
+        amount_paise=50_000_000,
+        refunds_last_30_days=9,
+        plan=CustomerPlan.FREE,
+        lifetime_value_paise=0,
+        previously_refunded_paise=1,
+    )
+
+    score, factors = score_action(risky)
+
+    assert score == 100
+    assert sum(f.points for f in factors) > 100  # the breakdown keeps the raw points
+
+
+def test_partly_refunded_payment_adds_points() -> None:
+    plain, _ = score_action(_input())
+    partly, _ = score_action(_input(previously_refunded_paise=1))
+
+    assert partly - plain == risk_config.PARTLY_REFUNDED_POINTS
+
+
+def test_recent_refunds_points_are_capped() -> None:
+    five, _ = score_action(_input(refunds_last_30_days=5))
+    many, _ = score_action(_input(refunds_last_30_days=40))
+
+    assert five == many
+
+
+@pytest.mark.parametrize(
+    ("amount", "points"),
+    [(100_000, 0), (100_001, 5), (200_000, 5), (200_001, 15), (10_000_000, 25), (10_000_001, 35)],
+)
+def test_amount_tiers(amount: int, points: int) -> None:
+    _, factors = score_action(_input(amount_paise=amount, lifetime_value_paise=10**9))
+
+    assert next(f.points for f in factors if f.factor == "amount") == points
+
+
+@pytest.mark.parametrize(
+    ("score", "route"),
+    [
+        (0, "auto"),
+        (29, "auto"),
+        (30, "approval"),
+        (70, "approval"),
+        (71, "blocked"),
+        (100, "blocked"),
+    ],
+)
+def test_route_boundaries(score: int, route: str) -> None:
+    assert route_action(score, 1_000, CAP)[0] == route
+
+
+@pytest.mark.parametrize(
+    ("score", "amount", "route"),
+    [
+        (10, CAP, "auto"),
+        (10, CAP + 1, "approval"),
+        (50, CAP + 1, "approval"),
+        (71, CAP + 1, "blocked"),
+    ],
+)
+def test_auto_refund_cap_never_runs_automatically(score: int, amount: int, route: str) -> None:
+    result_route, reasons = route_action(score, amount, CAP)
+
+    assert result_route == route
+    if amount > CAP and route == "approval":
+        assert "above_auto_refund_cap" in reasons
+
+
+def test_input_has_no_room_for_triage_category_or_llm_confidence() -> None:
+    for extra in ({"category": "billing_issue"}, {"confidence": 0.99}):
+        with pytest.raises(ValidationError):
+            _input(**extra)
+
+
+def test_assessment_is_deterministic() -> None:
+    first = assess(_demo_input("duplicate_charge"), auto_cap_paise=CAP)
+    second = assess(_demo_input("duplicate_charge"), auto_cap_paise=CAP)
+
+    assert first == second
