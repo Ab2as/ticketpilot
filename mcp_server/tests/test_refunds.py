@@ -29,14 +29,10 @@ from app.models.enums import ActionStatus, PaymentStatus
 from app.models.support import Action, AgentRun, Ticket
 from seed.data import ANCHOR, DEMO_CUSTOMERS
 from tests.db import migrate, seed, temporary_database
-from ticketpilot_mcp import actions, repository
-from ticketpilot_mcp.actions import (
-    IssueRefundInput,
-    RecordRiskInput,
-    RecordRiskOut,
-    RefundResultOut,
-)
+from ticketpilot_mcp import actions, refunds, repository
+from ticketpilot_mcp.actions import RecordRiskInput, RecordRiskOut
 from ticketpilot_mcp.db import create_read_only_engine, create_write_engine
+from ticketpilot_mcp.refunds import REFUND, IssueRefundInput, RefundResultOut
 
 pytestmark = [pytest.mark.anyio, pytest.mark.usefixtures("duplicate_rule_off")]
 
@@ -175,7 +171,7 @@ def _params(case: PaymentCase, **overrides: Any) -> IssueRefundInput:
 
 async def _refund(writer: Sessions, params: IssueRefundInput, cap: int = NO_CAP) -> RefundResultOut:
     async with writer() as session:
-        return await actions.issue_refund(session, params, now=ANCHOR, auto_cap_paise=cap)
+        return await actions.run_action(session, REFUND, params, now=ANCHOR, auto_cap_paise=cap)
 
 
 async def _record_risk(
@@ -428,7 +424,7 @@ async def test_execute_revalidates_after_payment_changed(
     result = await _refund(writer, _params(case, amount_paise=case.amount_paise, dry_run=False))
 
     [row] = await _actions_for(owner, f"{case.run_id}:0")
-    assert not result.ok and result.error == actions.EXCEEDS_REFUNDABLE
+    assert not result.ok and result.error == refunds.EXCEEDS_REFUNDABLE
     assert row.status == ActionStatus.FAILED
     assert (await _payment(owner, case.payment_id)).refunded_amount_paise == 100
 
@@ -578,7 +574,7 @@ async def test_record_risk_retry_with_same_values_is_a_replay(
 async def test_over_refund_is_rejected(writer: Sessions, case: PaymentCase) -> None:
     result = await _refund(writer, _params(case, amount_paise=case.amount_paise + 1))
 
-    assert not result.ok and result.error == actions.EXCEEDS_REFUNDABLE
+    assert not result.ok and result.error == refunds.EXCEEDS_REFUNDABLE
 
 
 async def test_over_refund_after_partial_refund_is_rejected(
@@ -592,7 +588,7 @@ async def test_over_refund_after_partial_refund_is_rejected(
         writer, _params(case, idempotency_key=f"{case.run_id}:1", amount_paise=rest + 1)
     )
 
-    assert not result.ok and result.error == actions.EXCEEDS_REFUNDABLE
+    assert not result.ok and result.error == refunds.EXCEEDS_REFUNDABLE
 
 
 async def test_fully_refunded_payment_cannot_be_refunded_again(
@@ -606,7 +602,7 @@ async def test_fully_refunded_payment_cannot_be_refunded_again(
         writer, _params(case, idempotency_key=f"{case.run_id}:1", amount_paise=1)
     )
 
-    assert not result.ok and result.error == actions.ALREADY_REFUNDED
+    assert not result.ok and result.error == refunds.ALREADY_REFUNDED
 
 
 async def test_another_customers_payment_is_rejected_like_a_missing_one(
@@ -619,7 +615,7 @@ async def test_another_customers_payment_is_rejected_like_a_missing_one(
         writer, _params(case, payment_id=uuid.uuid4(), idempotency_key=f"{case.run_id}:1")
     )
 
-    assert not foreign.ok and foreign.error == actions.PAYMENT_NOT_FOUND
+    assert not foreign.ok and foreign.error == refunds.PAYMENT_NOT_FOUND
     assert missing.error == foreign.error
     assert foreign.refundable_before_paise is None  # nothing about the payment leaks
     assert (await _payment(owner, other.payment_id)).refunded_amount_paise == 0
@@ -638,7 +634,7 @@ async def test_payment_that_was_never_charged_is_rejected(
 
     result = await _refund(writer, _params(case))
 
-    assert not result.ok and result.error == actions.NOT_REFUNDABLE
+    assert not result.ok and result.error == refunds.NOT_REFUNDABLE
 
 
 @pytest.mark.parametrize("amount", [0, -1])

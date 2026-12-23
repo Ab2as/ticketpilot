@@ -60,7 +60,7 @@ async def first_order_id(client: Client, customer: DemoCustomer) -> str:
 READ_TOOLS = {"get_customer", "get_orders", "get_payments", "get_shipment", "search_kb"}
 RUN_WRITE_TOOLS = {"issue_refund", "record_risk"}
 # Called by the admin API. They take the action's key and read the rest from the database.
-ADMIN_WRITE_TOOLS = {"execute_approved_refund": set(), "undo_refund": {"requested_by"}}
+ADMIN_WRITE_TOOLS = {"execute_approved_action": set(), "undo_action": {"requested_by"}}
 WRITE_TOOLS = RUN_WRITE_TOOLS | set(ADMIN_WRITE_TOOLS)
 
 

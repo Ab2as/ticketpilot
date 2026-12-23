@@ -1,7 +1,7 @@
 """A person's decision on a held refund: approve (perhaps with a lower amount), reject, undo.
 
 This module records decisions and keeps the ticket in step. It never changes a payment: the
-MCP server does that (execute_approved_refund, undo_refund) and reads the decision itself.
+MCP server does that (execute_approved_action, undo_action) and reads the decision itself.
 
 Approving stores the decision first and executes second, so a crash or an unreachable MCP
 server in between leaves the action "approved" and the same approval can be sent again. The
@@ -189,7 +189,7 @@ class ApprovalService:
 
         result = None
         if execute:
-            result = await self._call("execute_approved_refund", {"idempotency_key": key})
+            result = await self._call("execute_approved_action", {"idempotency_key": key})
         outcome = await self._settle(action_id)
         if outcome.status == ActionStatus.APPROVED:
             raise _unfinished(result)
@@ -224,7 +224,7 @@ class ApprovalService:
         result = None
         if execute:
             args = {"idempotency_key": key, "requested_by": reviewer}
-            result = await self._call("undo_refund", args)
+            result = await self._call("undo_action", args)
         outcome = await self._settle(action_id, only=ActionStatus.UNDONE)
         if outcome.status != ActionStatus.UNDONE:
             refusal = _refusal(result)

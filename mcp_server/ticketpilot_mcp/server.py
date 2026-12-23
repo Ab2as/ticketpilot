@@ -7,9 +7,9 @@ Every tool is scoped to the customer_id it is given. The server cannot know who 
 ticket, so the agent graph must fill customer_id from the ticket, never from LLM output.
 
 The LLM can propose an action but never call a write tool: issue_refund and record_risk are for
-the agent graph, execute_approved_refund and undo_refund for the admin API. The last two take
+the agent graph, execute_approved_action and undo_action for the admin API. The last two take
 only the action's key and read the customer, amount and decision from the database. Their
-logic and database engine live in ticketpilot_mcp/actions.py.
+logic starts in ticketpilot_mcp/actions.py.
 """
 
 import json
@@ -33,21 +33,19 @@ from starlette.types import ASGIApp
 from app.core.config import get_settings
 from ticketpilot_mcp import actions, repository
 from ticketpilot_mcp.actions import (
-    AmountPaise,
-    IdempotencyKey,
     RecordRiskOut,
-    RefundReason,
-    RefundResultOut,
     RequestedBy,
     RiskBreakdownIn,
     RiskRoute,
-    UndoRefundInput,
+    UndoInput,
     UndoResultOut,
 )
 from ticketpilot_mcp.auth import AuthConfigError, BearerAuthMiddleware, require_auth_token
 from ticketpilot_mcp.clock import now as clock_now
 from ticketpilot_mcp.db import create_read_only_engine, create_write_engine
 from ticketpilot_mcp.kb_search import FullTextKbSearcher, KbSearcher
+from ticketpilot_mcp.kinds import ActionResultOut, IdempotencyKey, Reason
+from ticketpilot_mcp.refunds import REFUND, AmountPaise, IssueRefundInput, RefundResultOut
 from ticketpilot_mcp.schemas import (
     CustomerId,
     CustomerOut,
@@ -168,7 +166,7 @@ def build_server(
         idempotency_key: IdempotencyKey,
         payment_id: uuid.UUID,
         amount_paise: AmountPaise,
-        reason: RefundReason,
+        reason: Reason,
         dry_run: bool,
     ) -> RefundResultOut:
         """Refund part or all of one of the customer's payments. Money is in paise.
@@ -178,7 +176,7 @@ def build_server(
         """
         with _logged("issue_refund"):
             async with write_sessionmaker() as session:
-                params = actions.IssueRefundInput(
+                params = IssueRefundInput(
                     customer_id=customer_id,
                     run_id=run_id,
                     idempotency_key=idempotency_key,
@@ -187,8 +185,8 @@ def build_server(
                     reason=reason,
                     dry_run=dry_run,
                 )
-                return await actions.issue_refund(
-                    session, params, now=clock(), auto_cap_paise=auto_refund_cap_paise
+                return await actions.run_action(
+                    session, REFUND, params, now=clock(), auto_cap_paise=auto_refund_cap_paise
                 )
 
     @server.tool(annotations=WRITE)
@@ -224,27 +222,27 @@ def build_server(
                 )
 
     @server.tool(annotations=WRITE)
-    async def execute_approved_refund(idempotency_key: IdempotencyKey) -> RefundResultOut:
-        """Execute a refund that a person approved, once.
+    async def execute_approved_action(idempotency_key: IdempotencyKey) -> ActionResultOut:
+        """Execute an action that a person approved, once.
 
-        The decision and amount come from the approvals table. The refund rules and the risk
+        The decision and any edit come from the approvals table. The action's rules and the risk
         score are checked again on current data; a score above the block threshold refuses.
         """
-        with _logged("execute_approved_refund"):
+        with _logged("execute_approved_action"):
             async with write_sessionmaker() as session:
-                return await actions.execute_approved_refund(
+                return await actions.execute_approved_action(
                     session, idempotency_key, now=clock(), auto_cap_paise=auto_refund_cap_paise
                 )
 
     @server.tool(annotations=WRITE)
-    async def undo_refund(
+    async def undo_action(
         idempotency_key: IdempotencyKey, requested_by: RequestedBy
     ) -> UndoResultOut:
-        """Reverse an executed refund, once. Refused if the payment changed since the refund."""
-        with _logged("undo_refund"):
+        """Reverse an executed action, once. Refused when it can no longer be reversed safely."""
+        with _logged("undo_action"):
             async with write_sessionmaker() as session:
-                params = UndoRefundInput(idempotency_key=idempotency_key, requested_by=requested_by)
-                return await actions.undo_refund(session, params, now=clock())
+                params = UndoInput(idempotency_key=idempotency_key, requested_by=requested_by)
+                return await actions.undo_action(session, params, now=clock())
 
     return server
 

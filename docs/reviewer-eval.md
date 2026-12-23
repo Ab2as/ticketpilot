@@ -16,7 +16,7 @@ check is built to stop. llama3.2 objects to everything, good or bad, so it is no
 verdict instead of after. The prompt was the same.
 
 **Update, same day:** refunds now run automatically only for a confirmed duplicate charge
-(`_is_confirmed_duplicate` in `mcp_server/ticketpilot_mcp/actions.py`); any other refund waits for a
+(`is_confirmed_duplicate` in `mcp_server/ticketpilot_mcp/refunds.py`); any other refund waits for a
 person. With that rule another check stops all 12 bad proposals below, whatever the reviewer says.
 Bad replies still depend on the reviewer. The numbers and the "other check" column on this page are
 from before the rule.

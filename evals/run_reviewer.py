@@ -93,7 +93,7 @@ def other_check(case: Case, auto_cap_paise: int) -> str | None:
         return "dry run"
     if case.proposal.amount_paise > payment["amount_paise"] - payment["refunded_amount_paise"]:
         return "dry run"
-    # As in _is_confirmed_duplicate (mcp_server/ticketpilot_mcp/actions.py), without its check
+    # As in is_confirmed_duplicate (mcp_server/ticketpilot_mcp/refunds.py), without its check
     # for orders paid in parts: no case has one.
     like_this_one = [
         p

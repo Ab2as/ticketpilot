@@ -53,7 +53,7 @@ READ_TOOLS: dict[str, type[_ToolArgs]] = {
 # Write tools on the MCP server, never called on the LLM's request: the graph calls the first
 # two, the admin API (app/agents/approvals.py) the other two.
 WRITE_TOOLS: frozenset[str] = frozenset(
-    {"issue_refund", "record_risk", "execute_approved_refund", "undo_refund"}
+    {"issue_refund", "record_risk", "execute_approved_action", "undo_action"}
 )
 
 

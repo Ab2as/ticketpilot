@@ -13,12 +13,13 @@ from app.models.enums import CustomerPlan
 from app.safety import risk_config as cfg
 
 Route = Literal["auto", "approval", "blocked"]
+RiskAction = Literal["issue_refund"]
 
 
 class RiskInput(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    action: Literal["issue_refund"]
+    action: RiskAction
     amount_paise: int = Field(gt=0)
     refunds_last_30_days: int = Field(ge=0)
     plan: CustomerPlan
