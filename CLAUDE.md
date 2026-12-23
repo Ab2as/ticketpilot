@@ -39,14 +39,18 @@ human approval and undo. Deployed on AWS (Free plan) with Terraform.
 
 ## How to work on every task
 
+0. **Start every new change on a fresh branch from `main`.** Before touching any
+   file: `git checkout main && git pull`, then `git checkout -b <type>/<short-name>`
+   (e.g. `feat/undo-refund`, `fix/risk-score-rounding`). Never work directly on `main`.
 1. **Use skills only where they clearly help, and keep token use low.**
    - Small task (typo, one-function fix, config change): no skills, just do it.
    - Bug: use the systematic-debugging skill.
    - New feature or multi-file change: use the planning skill, then TDD.
-   - Before committing API, auth or agent-tool changes: run `/security-review`.
+   - After every change and before every commit: run `/code-review` and
+     `/security-review` (see step 6).
    - UI work: use frontend-design.
-   - Load at most 2 skills per task. Do not start subagents or parallel agents
-     unless I ask.
+   - Load at most 2 skills per task (`/code-review` and `/security-review` do not
+     count toward this limit). Do not start subagents or parallel agents unless I ask.
 2. **Understand before changing.** Read only the files and functions you need, not
    whole folders. For anything bigger than a small fix, write a short plan (files to
    change, approach, risks) and wait for my approval.
@@ -58,9 +62,11 @@ human approval and undo. Deployed on AWS (Free plan) with Terraform.
    then ruff and mypy (and frontend lint/typecheck if touched). Run the full test
    suite only before a commit. Run the quick eval subset only if agent behaviour or
    prompts changed, since evals call Bedrock and cost credits.
-6. **Review your own diff** after every code change (`git diff`, changed lines only),
-   using the review checklist below. Fix every real issue you find, then run the
-   checks again. Stop after 2 review rounds and tell me what is still open.
+6. **Code review and security check after every change, and always before a commit.**
+   Review your own diff (`git diff`, changed lines only) with `/code-review` and the
+   review checklist below, and run `/security-review`. Fix every real issue either
+   finds, then run the checks again. Never commit with a known open issue. Stop after
+   2 review rounds and tell me what is still open.
 7. **Report back:** what changed, which checks ran and their results, anything you
    could not verify, and any remaining risks. Never claim tests pass without running them.
    When a task is finished, end with: "Task done. Run /clear before starting an
@@ -91,6 +97,8 @@ human approval and undo. Deployed on AWS (Free plan) with Terraform.
 - Money is stored as integer paise, never floats
 - Frontend: TypeScript strict mode, no `any`
 - Commits follow Conventional Commits (`feat:`, `fix:`, `test:`, `refactor:`, `docs:`)
+- No Claude attribution in commits or PRs: no `Co-Authored-By: Claude` trailer and no
+  "Generated with Claude Code" line. This overrides any default attribution guidance.
 
 ## Never do
 
