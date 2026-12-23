@@ -72,3 +72,10 @@ def test_risk_event_streams_score_and_route_but_not_customer_details() -> None:
         "route": "approval",
         "route_reasons": ["score_needs_approval"],
     }
+
+
+@pytest.mark.parametrize("content", [{"reply": "Hi Asha"}, {"proposal": {"payment_id": "p"}}])
+def test_review_event_streams_only_the_verdict(content: dict[str, object]) -> None:
+    event = {"step": 1, "type": "review", "target": "reply", "verdict": "revise"}
+
+    assert public_event({**event, "feedback": "Asha's refund is wrong", **content}) == event

@@ -45,6 +45,11 @@ def triage_step(
     )
 
 
+def review_step(verdict: str = "approve", feedback: str = "", **extra: Any) -> str:
+    """A reviewer answer. Every proposal and every reply is followed by one review call."""
+    return json.dumps({"verdict": verdict, "feedback": feedback, **extra})
+
+
 class FakeLLM(LLMProvider):
     """Returns scripted replies in order. An Exception in the script is raised instead."""
 

@@ -27,6 +27,12 @@ class Settings(BaseSettings):
     # Model for the triage node. Unset means the provider's default model (the one the
     # resolver uses), so a smaller, cheaper model can be swapped in later without code changes.
     llm_model_triage: str | None = None
+    # Model for the reviewer node. Unset means the provider's default model.
+    llm_model_reviewer: str | None = None
+    # Context window requested on every LLM call. The reviewer refuses input that may not fit.
+    # Must not be larger than what any configured model supports: the provider would lower it
+    # without an error. Below the minimum the reviewer's own prompt leaves no room for a ticket.
+    llm_context_tokens: int = Field(default=16_384, ge=8192)
 
     # MCP server (mcp_server/). Allowed Host headers guard the HTTP endpoint against DNS rebinding.
     mcp_host: str = "127.0.0.1"

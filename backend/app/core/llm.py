@@ -54,6 +54,7 @@ class _OllamaChatResponse(BaseModel):
 class OllamaProvider(LLMProvider):
     def __init__(self, settings: Settings, client: httpx.AsyncClient | None = None) -> None:
         self._default_model = settings.ollama_model
+        self._context_tokens = settings.llm_context_tokens
         self._owns_client = client is None
         self._client = client or httpx.AsyncClient(
             base_url=settings.ollama_base_url, timeout=settings.llm_timeout_seconds
@@ -74,7 +75,10 @@ class OllamaProvider(LLMProvider):
             "model": model or self._default_model,
             "messages": [m.model_dump() for m in messages],
             "stream": False,
-            "options": {"temperature": temperature},
+            # Without num_ctx Ollama uses a small default and silently drops the oldest
+            # messages when the prompt is longer. The same value on every call also keeps it
+            # from reloading the model between nodes.
+            "options": {"temperature": temperature, "num_ctx": self._context_tokens},
         }
         try:
             response = await self._client.post("/api/chat", json=payload)
