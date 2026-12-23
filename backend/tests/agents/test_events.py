@@ -1,7 +1,9 @@
 import asyncio
 import uuid
 
-from app.agents.events import RunEventBus
+import pytest
+
+from app.agents.events import RunEventBus, public_event
 
 
 async def _collect(bus: RunEventBus, ticket_id: uuid.UUID) -> list[dict[str, object]]:
@@ -40,3 +42,16 @@ async def test_publish_to_unknown_channel_is_ignored() -> None:
     bus = RunEventBus()
 
     await bus.publish(uuid.uuid4(), {"n": 1})
+
+
+@pytest.mark.parametrize("event_type", ["action_dry_run", "action_executed", "action_failed"])
+def test_action_events_stream_without_tool_data_or_errors(event_type: str) -> None:
+    event = {
+        "type": event_type,
+        "tool": "issue_refund",
+        "ok": False,
+        "data": {"refundable_before_paise": 1234},
+        "error": "payment not found for this customer",
+    }
+
+    assert public_event(event) == {"type": event_type, "tool": "issue_refund", "ok": False}

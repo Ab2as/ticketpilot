@@ -1,4 +1,7 @@
-"""Fixtures: one seeded database per test session, shared by all tests (the server is read-only)."""
+"""Fixtures: one seeded database per test session, shared by the read tool tests.
+
+Tests that write (test_refunds.py) use their own database, so this one never changes.
+"""
 
 import secrets
 from collections.abc import AsyncIterator, Callable, Iterator
@@ -12,7 +15,7 @@ from starlette.types import ASGIApp
 
 from seed.data import ANCHOR, DEMO_CUSTOMERS, DemoCustomer
 from tests.db import migrate, seed, temporary_database
-from ticketpilot_mcp.db import create_read_only_engine
+from ticketpilot_mcp.db import create_read_only_engine, create_write_engine
 from ticketpilot_mcp.kb_search import FullTextKbSearcher
 from ticketpilot_mcp.server import build_app, build_server
 
@@ -39,16 +42,28 @@ async def read_only_engine(seeded_db_url: str) -> AsyncIterator[AsyncEngine]:
     await engine.dispose()
 
 
+@pytest.fixture
+async def write_engine(seeded_db_url: str) -> AsyncIterator[AsyncEngine]:
+    engine = create_write_engine(seeded_db_url)
+    yield engine
+    await engine.dispose()
+
+
 @pytest.fixture(scope="session")
 def auth_token() -> str:
     return secrets.token_hex(32)
 
 
 @pytest.fixture
-async def mcp_app(read_only_engine: AsyncEngine, auth_token: str) -> AsyncIterator[ASGIApp]:
+async def mcp_app(
+    read_only_engine: AsyncEngine, write_engine: AsyncEngine, auth_token: str
+) -> AsyncIterator[ASGIApp]:
     """The real HTTP app (auth, Host/Origin checks, MCP transport), served in-process."""
     server = build_server(
-        async_sessionmaker(read_only_engine), FullTextKbSearcher(), clock=lambda: ANCHOR
+        async_sessionmaker(read_only_engine),
+        FullTextKbSearcher(),
+        write_sessionmaker=async_sessionmaker(write_engine),
+        clock=lambda: ANCHOR,
     )
     app = build_app(server, auth_token, allowed_hosts=["127.0.0.1:*"])
     async with server.session_manager.run():

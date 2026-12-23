@@ -1,15 +1,19 @@
-"""The TicketPilot MCP server: 5 read-only tools over the fake business backend.
+"""The TicketPilot MCP server: 5 read tools and 1 write tool over the fake business backend.
 
 Run it with `ticketpilot-mcp` (streamable HTTP on MCP_HOST:MCP_PORT, path /mcp). Every
 request needs `Authorization: Bearer <MCP_AUTH_TOKEN>`.
 
 Every tool is scoped to the customer_id it is given. The server cannot know who owns the
 ticket, so the agent graph must fill customer_id from the ticket, never from LLM output.
+
+The write tool (issue_refund) is for the agent graph only: the LLM can propose an action but
+never call a write tool. Its logic and its database engine live in ticketpilot_mcp/actions.py.
 """
 
 import json
 import logging
 import time
+import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime
@@ -23,10 +27,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.types import ASGIApp
 
 from app.core.config import get_settings
-from ticketpilot_mcp import repository
+from ticketpilot_mcp import actions, repository
+from ticketpilot_mcp.actions import AmountPaise, IdempotencyKey, RefundReason, RefundResultOut
 from ticketpilot_mcp.auth import AuthConfigError, BearerAuthMiddleware, require_auth_token
 from ticketpilot_mcp.clock import now as clock_now
-from ticketpilot_mcp.db import create_read_only_engine
+from ticketpilot_mcp.db import create_read_only_engine, create_write_engine
 from ticketpilot_mcp.kb_search import FullTextKbSearcher, KbSearcher
 from ticketpilot_mcp.schemas import (
     CustomerId,
@@ -50,6 +55,9 @@ from ticketpilot_mcp.schemas import (
 logger = logging.getLogger("ticketpilot_mcp")
 
 READ_ONLY = ToolAnnotations(read_only_hint=True, idempotent_hint=True, open_world_hint=False)
+WRITE = ToolAnnotations(
+    read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=False
+)
 
 
 @contextmanager
@@ -76,12 +84,16 @@ def build_server(
     sessionmaker: async_sessionmaker[AsyncSession],
     kb_searcher: KbSearcher,
     *,
+    write_sessionmaker: async_sessionmaker[AsyncSession],
     clock: Callable[[], datetime],
 ) -> MCPServer:
-    """clock gives "now" for time-window fields; main() passes the clock module's now()."""
+    """clock gives "now" for time-window fields; main() passes the clock module's now().
+
+    sessionmaker is read-only; write_sessionmaker is used by the write tools and nothing else.
+    """
     server: MCPServer = MCPServer(
         "ticketpilot",
-        instructions="Read-only customer data and help articles for one ticket's customer.",
+        instructions="Customer data, help articles and support actions for one ticket's customer.",
     )
 
     @server.tool(annotations=READ_ONLY)
@@ -132,6 +144,34 @@ def build_server(
                 results = await kb_searcher.search(session, params.query, params.k)
                 return KbSearchOut(results=results)
 
+    @server.tool(annotations=WRITE)
+    async def issue_refund(
+        customer_id: CustomerId,
+        run_id: uuid.UUID,
+        idempotency_key: IdempotencyKey,
+        payment_id: uuid.UUID,
+        amount_paise: AmountPaise,
+        reason: RefundReason,
+        dry_run: bool,
+    ) -> RefundResultOut:
+        """Refund part or all of one of the customer's payments. Money is in paise.
+
+        Call with dry_run=true first; dry_run=false with the same idempotency_key then executes
+        it. A key seen before returns the stored outcome and never refunds twice.
+        """
+        with _logged("issue_refund"):
+            async with write_sessionmaker() as session:
+                params = actions.IssueRefundInput(
+                    customer_id=customer_id,
+                    run_id=run_id,
+                    idempotency_key=idempotency_key,
+                    payment_id=payment_id,
+                    amount_paise=amount_paise,
+                    reason=reason,
+                    dry_run=dry_run,
+                )
+                return await actions.issue_refund(session, params, now=clock())
+
     return server
 
 
@@ -152,9 +192,14 @@ def main() -> None:
     except AuthConfigError as exc:
         raise SystemExit(str(exc)) from None
     logging.basicConfig(level=settings.log_level, format="%(message)s")
-    engine = create_read_only_engine(settings.database_url, settings.mcp_statement_timeout_ms)
+    timeout_ms = settings.mcp_statement_timeout_ms
+    read_engine = create_read_only_engine(settings.database_url, timeout_ms)
+    write_engine = create_write_engine(settings.database_url, timeout_ms)
     server = build_server(
-        async_sessionmaker(engine), FullTextKbSearcher(), clock=lambda: clock_now(settings)
+        async_sessionmaker(read_engine),
+        FullTextKbSearcher(),
+        write_sessionmaker=async_sessionmaker(write_engine),
+        clock=lambda: clock_now(settings),
     )
     app = build_app(server, token, settings.mcp_allowed_hosts)
     # Uvicorn's access log has method, path and status only, never request headers.

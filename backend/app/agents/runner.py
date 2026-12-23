@@ -148,6 +148,19 @@ class AgentRunner:
                 body=ticket.body,
             )
             ticket.status = TicketStatus.IN_PROGRESS
+            # Saved before the graph runs: write actions are logged against this row.
+            session.add(
+                AgentRun(
+                    id=run_id,
+                    ticket_id=ticket_id,
+                    graph_state={"outcome": None},
+                    steps=[],
+                    tokens_in=0,
+                    tokens_out=0,
+                    cost_micro_usd=0,
+                    latency_ms=0,
+                )
+            )
             await session.commit()
 
         async def emit(event: dict[str, Any]) -> None:
@@ -156,7 +169,12 @@ class AgentRunner:
         try:
             async with self._tools_factory() as tools:
                 return await run_resolver(
-                    context, llm=self._llm, tools=tools, settings=self._settings, emit=emit
+                    context,
+                    llm=self._llm,
+                    tools=tools,
+                    settings=self._settings,
+                    emit=emit,
+                    run_id=run_id,
                 )
         except (McpConfigError, ToolUnavailableError) as exc:
             _log("mcp_unavailable", ticket_id, run_id, error=type(exc).__name__)
@@ -169,24 +187,23 @@ class AgentRunner:
         self, ticket_id: uuid.UUID, run_id: uuid.UUID, result: AgentResult, latency_ms: int
     ) -> None:
         async with self._sessionmaker() as session:
-            session.add(
-                AgentRun(
-                    id=run_id,
-                    ticket_id=ticket_id,
-                    graph_state={
-                        "outcome": result.outcome,
-                        "reason": result.reason,
-                        "draft_reply": result.draft_reply,
-                        "llm_calls": result.llm_calls,
-                        "triage": result.triage.model_dump(mode="json") if result.triage else None,
-                    },
-                    steps=result.steps,
-                    tokens_in=result.tokens_in,
-                    tokens_out=result.tokens_out,
-                    cost_micro_usd=0,  # local Ollama; Bedrock pricing comes with that provider
-                    latency_ms=latency_ms,
-                )
-            )
+            # Usually saved at run start; missing when the run crashed before that.
+            run = await session.get(AgentRun, run_id)
+            if run is None:
+                run = AgentRun(id=run_id, ticket_id=ticket_id)
+                session.add(run)
+            run.graph_state = {
+                "outcome": result.outcome,
+                "reason": result.reason,
+                "draft_reply": result.draft_reply,
+                "llm_calls": result.llm_calls,
+                "triage": result.triage.model_dump(mode="json") if result.triage else None,
+            }
+            run.steps = result.steps
+            run.tokens_in = result.tokens_in
+            run.tokens_out = result.tokens_out
+            run.cost_micro_usd = 0  # local Ollama; Bedrock pricing comes with that provider
+            run.latency_ms = latency_ms
             ticket = await session.get_one(Ticket, ticket_id)
             if result.triage is not None:
                 # Advisory labels for the queue; never used for authorization.

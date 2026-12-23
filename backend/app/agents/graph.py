@@ -1,16 +1,22 @@
-r"""The agent graph: triage -> read ticket -> read-only tools -> draft reply.
+r"""The agent graph: triage -> read ticket -> read-only tools -> optional action -> draft reply.
 
     triage -> start -> agent -> tools -> agent -> ... -> END
        \-> END (needs human) when triage failed and fell back
+                      agent -> act (dry run, then execute) -> agent
 
 Safety in code, not only in the prompt:
 - triage output is advisory only (see app/agents/triage.py): it is context for the resolver,
   never used for authorization, for customer_id or alone to allow an action;
 - only the read tools in READ_TOOLS can be called, with validated arguments;
+- the LLM can only propose a write action; the act node calls the write tool, first as a
+  dry run and then, only if that succeeded, for real. The idempotency key comes from run_id
+  and the action index, never from the LLM. At most MAX_ACTIONS_PER_RUN actions per run, and
+  refunds above agent_auto_refund_cap_paise go to a human;
 - customer_id comes from the ticket record and is injected into every tool call;
 - a step limit, per-call timeouts and retries with backoff; any failure ends the run
   with a safe "needs human" result instead of a guess;
-- a reply that says or promises an action is rejected (no write tools exist yet).
+- a reply that says or promises an action is rejected, even after an executed action: until
+  human approval exists, a person confirms actions to the customer.
 """
 
 import asyncio
@@ -23,6 +29,7 @@ from langgraph.errors import GraphRecursionError
 from langgraph.graph import END, StateGraph
 from pydantic import BaseModel, ValidationError, model_validator
 
+from app.agents.actions import MAX_ACTIONS_PER_RUN, RefundProposal, refund_args
 from app.agents.llm_calls import complete_with_retries, load_json_answer
 from app.agents.mcp_client import ToolClient, ToolResult, ToolUnavailableError
 from app.agents.prompts.resolver import (
@@ -62,15 +69,18 @@ class TicketContext(BaseModel):
 
 class AgentDecision(BaseModel):
     thought: str = ""
-    action: Literal["tool", "reply"]
+    action: Literal["tool", "reply", "propose"]
     tool: str | None = None
     args: dict[str, Any] = {}
     reply: str | None = None
+    proposal: RefundProposal | None = None
 
     @model_validator(mode="after")
     def _has_payload(self) -> "AgentDecision":
         if self.action == "tool" and not self.tool:
             raise ValueError("action 'tool' needs 'tool'")
+        if self.action == "propose" and self.proposal is None:
+            raise ValueError("action 'propose' needs 'proposal'")
         if self.action == "reply" and not (self.reply and self.reply.strip()):
             raise ValueError("action 'reply' needs a non-empty 'reply'")
         return self
@@ -99,7 +109,10 @@ class _State(TypedDict):
     tokens_in: int
     tokens_out: int
     pending: dict[str, Any] | None
-    next: Literal["start", "agent", "tools", "end"]
+    # A proposed action waiting for the act node, and how many proposals this run has had.
+    proposal: RefundProposal | None
+    actions_taken: int
+    next: Literal["start", "agent", "tools", "act", "end"]
     outcome: Outcome | None
     draft_reply: str | None
     reason: str | None
@@ -114,8 +127,14 @@ async def _no_emit(event: dict[str, Any]) -> None:
     return None
 
 
+def _succeeded(result: ToolResult) -> bool:
+    """A write tool call that went through and whose result says ok."""
+    return result.ok and isinstance(result.data, dict) and result.data.get("ok") is True
+
+
 def _build_graph(
     ticket: TicketContext,
+    run_id: uuid.UUID,
     llm: LLMProvider,
     tools: ToolClient,
     settings: Settings,
@@ -228,6 +247,9 @@ def _build_graph(
                 "draft_reply": reply,
             }
 
+        if decision.action == "propose":
+            return {**update, "steps": steps, "proposal": decision.proposal, "next": "act"}
+
         tool = decision.tool or ""
         try:
             args = build_tool_args(tool, decision.args, ticket.customer_id)
@@ -242,6 +264,87 @@ def _build_graph(
             }
         return {**update, "pending": {"tool": tool, "args": args}, "next": "tools"}
 
+    async def call_with_retries(tool: str, args: dict[str, Any]) -> ToolResult | None:
+        """None when the tool stayed unreachable. Safe for write tools: same key on every try."""
+        for attempt in range(retries + 1):
+            try:
+                async with asyncio.timeout(settings.mcp_tool_timeout_seconds):
+                    return await tools.call(tool, args)
+            except (ToolUnavailableError, TimeoutError):
+                if attempt < retries:
+                    await asyncio.sleep(backoff * 2**attempt)
+        return None
+
+    def result_for_llm(state: _State, tool: str, result: ToolResult) -> dict[str, Any]:
+        payload = json.dumps(result.data if result.ok else {"error": result.error}, default=str)
+        message = ChatMessage(
+            role="user", content=tool_result_message(tool, payload[:MAX_TOOL_RESULT_CHARS])
+        )
+        return {"messages": [*state["messages"], message], "next": "agent"}
+
+    async def act(state: _State) -> dict[str, Any]:
+        """Run one proposed action: dry run first, execute only if the dry run succeeded."""
+        proposal = state["proposal"]
+        if proposal is None:  # routing only sends here with a proposal
+            return await needs_human(state, "internal_error")
+        index = state["actions_taken"]
+        update: dict[str, Any] = {"proposal": None, "actions_taken": index + 1}
+        steps = await record(state, {"type": "action_proposed", **proposal.model_dump(mode="json")})
+        state = {**state, "steps": steps}
+        if index >= MAX_ACTIONS_PER_RUN:
+            return {**update, **(await needs_human(state, "action_limit"))}
+        if proposal.amount_paise > settings.agent_auto_refund_cap_paise:
+            return {**update, **(await needs_human(state, "above_auto_refund_cap"))}
+
+        async def attempt(state: _State, dry_run: bool) -> tuple[_State, ToolResult | None]:
+            """One call of the write tool, recorded as a step. None: tool unreachable."""
+            args = refund_args(
+                proposal,
+                customer_id=ticket.customer_id,
+                run_id=run_id,
+                index=index,
+                dry_run=dry_run,
+            )
+            result = await call_with_retries(proposal.action, args)
+            if result is None:
+                return state, None
+            ok = _succeeded(result)
+            event: dict[str, Any] = {
+                "type": "action_dry_run"
+                if dry_run
+                else "action_executed"
+                if ok
+                else "action_failed",
+                "tool": proposal.action,
+                "idempotency_key": args["idempotency_key"],
+                "ok": ok,
+            }
+            event |= {"data": result.data} if result.ok else {"error": result.error}
+            return {**state, "steps": await record(state, event)}, result
+
+        state, dry = await attempt(state, dry_run=True)
+        if dry is None:
+            return {**update, **(await needs_human(state, "tool_unavailable"))}
+        if not _succeeded(dry):
+            # The rules said no: tell the model, which can explain or hand over.
+            return {
+                **update,
+                "steps": state["steps"],
+                **result_for_llm(state, proposal.action, dry),
+            }
+
+        state, executed = await attempt(state, dry_run=False)
+        if executed is None:
+            return {**update, **(await needs_human(state, "tool_unavailable"))}
+        if not _succeeded(executed):
+            # The dry run passed but execution did not: something changed; a human looks.
+            return {**update, **(await needs_human(state, "action_failed"))}
+        return {
+            **update,
+            "steps": state["steps"],
+            **result_for_llm(state, proposal.action, executed),
+        }
+
     async def call_tool(state: _State) -> dict[str, Any]:
         pending = state["pending"]
         if pending is None:  # routing only sends here with a pending call
@@ -250,31 +353,14 @@ def _build_graph(
         steps = await record(state, {"type": "tool_call", "tool": tool, "args": args})
         state = {**state, "steps": steps}
 
-        result: ToolResult | None = None
-        for attempt in range(retries + 1):
-            try:
-                async with asyncio.timeout(settings.mcp_tool_timeout_seconds):
-                    result = await tools.call(tool, args)
-                break
-            except (ToolUnavailableError, TimeoutError):
-                if attempt < retries:
-                    await asyncio.sleep(backoff * 2**attempt)
+        result = await call_with_retries(tool, args)
         if result is None:
             return {"pending": None, **(await needs_human(state, "tool_unavailable"))}
 
         event: dict[str, Any] = {"type": "tool_result", "tool": tool, "ok": result.ok}
         event |= {"data": result.data} if result.ok else {"error": result.error}
         steps = await record(state, event)
-        payload = json.dumps(result.data if result.ok else {"error": result.error}, default=str)
-        message = ChatMessage(
-            role="user", content=tool_result_message(tool, payload[:MAX_TOOL_RESULT_CHARS])
-        )
-        return {
-            "steps": steps,
-            "messages": [*state["messages"], message],
-            "pending": None,
-            "next": "agent",
-        }
+        return {"steps": steps, "pending": None, **result_for_llm(state, tool, result)}
 
     def route(state: _State) -> str:
         return END if state["next"] == "end" else state["next"]
@@ -284,11 +370,13 @@ def _build_graph(
     graph.add_node("start", start)
     graph.add_node("agent", agent)
     graph.add_node("tools", call_tool)
+    graph.add_node("act", act)
     graph.set_entry_point("triage")
     graph.add_conditional_edges("triage", route, ["start", END])
     graph.add_edge("start", "agent")
-    graph.add_conditional_edges("agent", route, ["agent", "tools", END])
+    graph.add_conditional_edges("agent", route, ["agent", "tools", "act", END])
     graph.add_conditional_edges("tools", route, ["agent", END])
+    graph.add_conditional_edges("act", route, ["agent", END])
     return graph.compile()
 
 
@@ -299,9 +387,14 @@ async def run_resolver(
     tools: ToolClient,
     settings: Settings,
     emit: EmitFn | None = None,
+    run_id: uuid.UUID | None = None,
 ) -> AgentResult:
-    """Run the resolver on one ticket. Never raises for LLM/tool failures: it hands over."""
-    graph = _build_graph(ticket, llm, tools, settings, emit or _no_emit)
+    """Run the resolver on one ticket. Never raises for LLM/tool failures: it hands over.
+
+    run_id names the agent_runs row that write actions are logged against; the caller must
+    have saved that row before the run starts.
+    """
+    graph = _build_graph(ticket, run_id or uuid.uuid4(), llm, tools, settings, emit or _no_emit)
     initial: _State = {
         "messages": [],
         "steps": [],
@@ -312,6 +405,8 @@ async def run_resolver(
         "tokens_in": 0,
         "tokens_out": 0,
         "pending": None,
+        "proposal": None,
+        "actions_taken": 0,
         "next": "agent",
         "outcome": None,
         "draft_reply": None,

@@ -148,6 +148,53 @@ def test_0003_adds_nullable_refunded_at_and_rolls_back(empty_database_url: str) 
     assert "refunded_at" not in _run_sync(empty_database_url, _payment_columns)
 
 
+def _action_columns(conn: Connection) -> dict[str, Any]:
+    return {col["name"]: col for col in inspect(conn).get_columns("actions")}
+
+
+def _privileges(conn: Connection) -> dict[str, bool]:
+    def has(role: str, table: str, privilege: str) -> bool:
+        exists = conn.execute(
+            text("SELECT 1 FROM pg_roles WHERE rolname = :r"), {"r": role}
+        ).first()
+        if exists is None:
+            return False
+        return bool(
+            conn.execute(
+                text("SELECT has_table_privilege(:r, :t, :p)"),
+                {"r": role, "t": table, "p": privilege},
+            ).scalar_one()
+        )
+
+    return {
+        "reader_select_payments": has("tp_mcp_reader", "payments", "SELECT"),
+        "reader_select_actions": has("tp_mcp_reader", "actions", "SELECT"),
+        "reader_select_tickets": has("tp_mcp_reader", "tickets", "SELECT"),
+        "writer_insert_actions": has("tp_mcp_writer", "actions", "INSERT"),
+        "writer_update_customers": has("tp_mcp_writer", "customers", "UPDATE"),
+        "writer_delete_actions": has("tp_mcp_writer", "actions", "DELETE"),
+    }
+
+
+def test_0004_adds_mcp_roles_nullable_risk_score_and_rolls_back(empty_database_url: str) -> None:
+    cfg = _alembic_config(empty_database_url)
+    command.upgrade(cfg, "0004")
+
+    assert _run_sync(empty_database_url, _action_columns)["risk_score"]["nullable"] is True
+    assert _run_sync(empty_database_url, _privileges) == {
+        "reader_select_payments": True,
+        "reader_select_actions": False,
+        "reader_select_tickets": False,
+        "writer_insert_actions": True,
+        "writer_update_customers": False,
+        "writer_delete_actions": False,
+    }
+
+    command.downgrade(cfg, "0003")
+    assert _run_sync(empty_database_url, _action_columns)["risk_score"]["nullable"] is False
+    assert not any(_run_sync(empty_database_url, _privileges).values())
+
+
 def test_negative_order_amount_is_rejected(empty_database_url: str) -> None:
     command.upgrade(_alembic_config(empty_database_url), "head")
 

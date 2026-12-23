@@ -20,6 +20,19 @@ def reply_step(reply: str, thought: str = "done") -> str:
     return decision(thought=thought, action="reply", reply=reply)
 
 
+def propose_refund_step(
+    payment_id: str, amount_paise: int, reason: str = "Duplicate charge", **extra: Any
+) -> str:
+    proposal = {
+        "action": "issue_refund",
+        "payment_id": payment_id,
+        "amount_paise": amount_paise,
+        "reason": reason,
+        **extra,
+    }
+    return decision(thought="refund it", action="propose", proposal=proposal)
+
+
 def triage_step(
     category: str = "delivery_issue",
     priority: str = "medium",

@@ -27,6 +27,8 @@ def public_event(event: Event) -> Event:
             if isinstance(data, dict):
                 public["counts"] = {k: len(v) for k, v in data.items() if isinstance(v, list)}
             return public
+        case "action_dry_run" | "action_executed" | "action_failed":
+            return {k: v for k, v in event.items() if k not in ("data", "error")}
         case "tool_call":
             args = {k: v for k, v in event.get("args", {}).items() if k != "customer_id"}
             return {**event, "args": args}

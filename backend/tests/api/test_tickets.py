@@ -16,7 +16,14 @@ from app.agents.events import RunEventBus
 from app.agents.graph import NEEDS_HUMAN_REPLY
 from app.agents.mcp_client import McpConfigError, ToolClient, ToolResult
 from app.models.support import AgentRun, Ticket
-from tests.agents.fakes import FakeLLM, FakeTools, reply_step, tool_step, triage_step
+from tests.agents.fakes import (
+    FakeLLM,
+    FakeTools,
+    propose_refund_step,
+    reply_step,
+    tool_step,
+    triage_step,
+)
 from tests.api.conftest import fake_tools_factory, make_runner
 
 DEMO_EMAIL = "demo1@example.com"
@@ -207,6 +214,43 @@ async def test_stream_unknown_ticket_is_404(
     response = await client.get(f"/tickets/{uuid.uuid4()}/stream")
 
     assert response.status_code == 404
+
+
+class _RunRowCheckingTools(FakeTools):
+    """Records whether the agent_runs row named in an issue_refund call already exists."""
+
+    def __init__(self, sessionmaker: async_sessionmaker[AsyncSession]) -> None:
+        super().__init__()
+        self._sessionmaker = sessionmaker
+        self.run_row_existed: list[bool] = []
+
+    async def call(self, name: str, args: dict[str, Any]) -> ToolResult:
+        if name == "issue_refund":
+            async with self._sessionmaker() as session:
+                run = await session.get(AgentRun, uuid.UUID(args["run_id"]))
+            self.run_row_existed.append(run is not None)
+            self.calls.append((name, dict(args)))
+            return ToolResult(ok=True, data={"ok": True})
+        return await super().call(name, args)
+
+
+async def test_agent_run_row_exists_before_any_write_action(
+    api: Any, sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    payment_id = str(uuid.uuid4())
+    llm = FakeLLM(
+        [triage_step(), propose_refund_step(payment_id, 500), reply_step("A teammate will check.")]
+    )
+    tools = _RunRowCheckingTools(sessionmaker)
+    client = api(make_runner(sessionmaker, llm, tools_factory=fake_tools_factory(tools)))
+
+    response = await client.post("/tickets", json=NEW_TICKET)
+
+    _, run = await _load(sessionmaker, response.json()["ticket_id"])
+    assert tools.run_row_existed == [True, True]
+    issue_calls = [args for name, args in tools.calls if name == "issue_refund"]
+    assert {c["run_id"] for c in issue_calls} == {str(run.id)}
+    assert run.graph_state["outcome"] == "replied"
 
 
 async def test_unexpected_crash_still_saves_run_and_escalates(

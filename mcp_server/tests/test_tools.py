@@ -57,20 +57,43 @@ async def first_order_id(client: Client, customer: DemoCustomer) -> str:
 # --- tool registration ---
 
 
-async def test_exactly_the_five_read_only_tools_are_listed(client: Client) -> None:
+READ_TOOLS = {"get_customer", "get_orders", "get_payments", "get_shipment", "search_kb"}
+WRITE_TOOLS = {"issue_refund"}
+
+
+async def test_exactly_the_read_and_write_tools_are_listed(client: Client) -> None:
     tools = (await client.list_tools()).tools
 
-    assert {t.name for t in tools} == {
-        "get_customer",
-        "get_orders",
-        "get_payments",
-        "get_shipment",
-        "search_kb",
-    }
+    assert {t.name for t in tools} == READ_TOOLS | WRITE_TOOLS
     for tool in tools:
         assert tool.annotations is not None
-        assert tool.annotations.read_only_hint is True
+        assert tool.annotations.read_only_hint is (tool.name in READ_TOOLS)
         assert "customer_id" in tool.input_schema["required"]
+
+
+async def test_write_tools_are_marked_destructive_and_idempotent(client: Client) -> None:
+    tools = {t.name: t for t in (await client.list_tools()).tools}
+
+    for name in WRITE_TOOLS:
+        annotations = tools[name].annotations
+        assert annotations is not None
+        assert annotations.destructive_hint is True
+        assert annotations.idempotent_hint is True
+        assert {"idempotency_key", "run_id", "dry_run"} <= set(tools[name].input_schema["required"])
+
+
+async def test_issue_refund_rejects_non_positive_amount(client: Client) -> None:
+    await call_error(
+        client,
+        "issue_refund",
+        customer_id=UNKNOWN_ID,
+        run_id=UNKNOWN_ID,
+        idempotency_key="k",
+        payment_id=UNKNOWN_ID,
+        amount_paise=0,
+        reason="test",
+        dry_run=True,
+    )
 
 
 # --- get_customer ---

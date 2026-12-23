@@ -59,6 +59,9 @@ async def get_customer(
     session: AsyncSession, params: GetCustomerInput, *, now: datetime
 ) -> CustomerOut:
     customer = await require_customer(session, params.customer_id)
+    # `now` comes from the MCP server's clock, which REFERENCE_NOW can pin in local/test/demo.
+    # TODO(risk scoring): when risk scoring uses refunds in the last 30 days, it must decide
+    # which clock it uses (real time vs. this demo clock) rather than reuse this count blindly.
     window_start = now - REFUND_WINDOW
     count, total, recent = (
         await session.execute(

@@ -2,6 +2,9 @@
 
 The LLM chooses the tool and its arguments, except customer_id: that always comes from the
 ticket record. Any customer_id in LLM output is dropped before validation.
+
+Write tools are never callable by the LLM: it can only propose an action (see
+app/agents/actions.py), and the graph decides whether to call the write tool.
 """
 
 import uuid
@@ -36,7 +39,7 @@ class SearchKbArgs(_ToolArgs):
     k: int = Field(default=5, ge=1, le=10)
 
 
-# Limits match mcp_server/ticketpilot_mcp/schemas.py. No write tools until risk checks exist.
+# Limits match mcp_server/ticketpilot_mcp/schemas.py.
 READ_TOOLS: dict[str, type[_ToolArgs]] = {
     "get_customer": GetCustomerArgs,
     "get_orders": GetOrdersArgs,
@@ -45,6 +48,9 @@ READ_TOOLS: dict[str, type[_ToolArgs]] = {
     "search_kb": SearchKbArgs,
 }
 
+# Write tools on the MCP server. Only the graph calls them, never on the LLM's request.
+WRITE_TOOLS: frozenset[str] = frozenset({"issue_refund"})
+
 
 class ToolArgsError(ValueError):
     """The LLM asked for a tool that does not exist or gave invalid arguments."""
@@ -52,6 +58,11 @@ class ToolArgsError(ValueError):
 
 def build_tool_args(tool: str, llm_args: dict[str, Any], customer_id: uuid.UUID) -> dict[str, Any]:
     """Validate the LLM's arguments and inject the ticket owner's customer_id."""
+    if tool in WRITE_TOOLS:
+        raise ToolArgsError(
+            f"{tool} is an action, not a tool you can call. Propose it instead "
+            '("action": "propose").'
+        )
     model = READ_TOOLS.get(tool)
     if model is None:
         raise ToolArgsError(f"Unknown tool {tool!r}. Allowed: {', '.join(READ_TOOLS)}.")

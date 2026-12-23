@@ -88,7 +88,8 @@ class Action(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
     idempotency_key: Mapped[str] = mapped_column(String(128), unique=True)
     params: Mapped[dict[str, Any]] = mapped_column(JSONB)
     dry_run_result: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
-    risk_score: Mapped[int] = mapped_column(SmallInteger)
+    # NULL until the action is risk-scored.
+    risk_score: Mapped[int | None] = mapped_column(SmallInteger)
     status: Mapped[str] = mapped_column(String(32), index=True)
     executed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     undone_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

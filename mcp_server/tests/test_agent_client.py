@@ -48,9 +48,14 @@ def test_compose_publishes_api_on_localhost_only() -> None:
 
 
 @pytest.fixture
-async def compose_app(read_only_engine: AsyncEngine, auth_token: str) -> AsyncIterator[ASGIApp]:
+async def compose_app(
+    read_only_engine: AsyncEngine, write_engine: AsyncEngine, auth_token: str
+) -> AsyncIterator[ASGIApp]:
     server = build_server(
-        async_sessionmaker(read_only_engine), FullTextKbSearcher(), clock=lambda: ANCHOR
+        async_sessionmaker(read_only_engine),
+        FullTextKbSearcher(),
+        write_sessionmaker=async_sessionmaker(write_engine),
+        clock=lambda: ANCHOR,
     )
     app = build_app(server, auth_token, allowed_hosts=compose_allowed_hosts())
     async with server.session_manager.run():

@@ -2,7 +2,7 @@ from datetime import datetime
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -12,7 +12,10 @@ class Settings(BaseSettings):
     # Repo-root .env is found whether the app runs from the root or from backend/.
     model_config = SettingsConfigDict(env_file=(".env", "../.env"), extra="ignore")
 
-    env: Literal["local", "test", "prod"] = "local"
+    # local: a developer machine. test: the test suites. demo: the portfolio demo on AWS,
+    # synthetic data only (may seed and may use REFERENCE_NOW). prod: real data; seeding and
+    # REFERENCE_NOW are refused.
+    env: Literal["local", "test", "demo", "prod"] = "local"
     log_level: str = "INFO"
 
     database_url: str
@@ -39,7 +42,9 @@ class Settings(BaseSettings):
     # Demo clock. The seed data is fixed around 2026-12-01 (seed.data.ANCHOR), so time-window
     # counts such as get_customer's refunds_last_30_days would drift as real time passes. Set
     # REFERENCE_NOW to the anchor to keep the seeded demo consistent. Unset (the default) means
-    # the real clock. Read only by ticketpilot_mcp.clock.now(); never use it for anything else.
+    # the real clock. Allowed with ENV=local, test or demo; refused at startup with ENV=prod,
+    # where a frozen clock would undercount recent refunds. Read only by
+    # ticketpilot_mcp.clock.now(); never use it for anything else.
     reference_now: datetime | None = None
 
     @field_validator("reference_now", mode="before")
@@ -48,10 +53,19 @@ class Settings(BaseSettings):
         # docker-compose passes "" when REFERENCE_NOW is not set in .env.
         return None if value == "" else value
 
+    @model_validator(mode="after")
+    def _no_demo_clock_in_prod(self) -> "Settings":
+        if self.env == "prod" and self.reference_now is not None:
+            raise ValueError("REFERENCE_NOW is a demo clock and must not be set when ENV=prod")
+        return self
+
     # Agent limits: LLM decisions per run, retries for transient tool/LLM failures.
     agent_max_steps: int = Field(default=6, ge=1, le=20)
     agent_max_retries: int = Field(default=2, ge=0, le=5)
     agent_retry_backoff_seconds: float = Field(default=0.5, ge=0)
+    # Hard limit: the graph executes a refund on its own only up to this amount (₹2,000).
+    # Larger refunds go to a human.
+    agent_auto_refund_cap_paise: int = Field(default=200_000, gt=0)
 
 
 @lru_cache
