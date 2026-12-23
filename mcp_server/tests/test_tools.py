@@ -58,7 +58,10 @@ async def first_order_id(client: Client, customer: DemoCustomer) -> str:
 
 
 READ_TOOLS = {"get_customer", "get_orders", "get_payments", "get_shipment", "search_kb"}
-WRITE_TOOLS = {"issue_refund", "record_risk"}
+RUN_WRITE_TOOLS = {"issue_refund", "record_risk"}
+# Called by the admin API. They take the action's key and read the rest from the database.
+ADMIN_WRITE_TOOLS = {"execute_approved_refund": set(), "undo_refund": {"requested_by"}}
+WRITE_TOOLS = RUN_WRITE_TOOLS | set(ADMIN_WRITE_TOOLS)
 
 
 async def test_exactly_the_read_and_write_tools_are_listed(client: Client) -> None:
@@ -68,7 +71,17 @@ async def test_exactly_the_read_and_write_tools_are_listed(client: Client) -> No
     for tool in tools:
         assert tool.annotations is not None
         assert tool.annotations.read_only_hint is (tool.name in READ_TOOLS)
-        assert "customer_id" in tool.input_schema["required"]
+        assert ("customer_id" in tool.input_schema["required"]) is (
+            tool.name not in ADMIN_WRITE_TOOLS
+        )
+
+
+async def test_admin_tools_take_only_the_key(client: Client) -> None:
+    """No amount, decision or customer from the caller: those come from the database."""
+    tools = {t.name: t for t in (await client.list_tools()).tools}
+
+    for name, extra in ADMIN_WRITE_TOOLS.items():
+        assert set(tools[name].input_schema["properties"]) == {"idempotency_key"} | extra
 
 
 async def test_write_tools_are_marked_destructive_and_idempotent(client: Client) -> None:
@@ -79,7 +92,9 @@ async def test_write_tools_are_marked_destructive_and_idempotent(client: Client)
         assert annotations is not None
         assert annotations.destructive_hint is True
         assert annotations.idempotent_hint is True
-        assert {"idempotency_key", "run_id"} <= set(tools[name].input_schema["required"])
+        required = set(tools[name].input_schema["required"])
+        assert "idempotency_key" in required
+        assert ("run_id" in required) is (name in RUN_WRITE_TOOLS)
 
 
 async def test_issue_refund_rejects_non_positive_amount(client: Client) -> None:

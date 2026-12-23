@@ -1,4 +1,4 @@
-"""The TicketPilot MCP server: 5 read tools and 2 write tools over the fake business backend.
+"""The TicketPilot MCP server: 5 read tools and 4 write tools over the fake business backend.
 
 Run it with `ticketpilot-mcp` (streamable HTTP on MCP_HOST:MCP_PORT, path /mcp). Every
 request needs `Authorization: Bearer <MCP_AUTH_TOKEN>`.
@@ -6,9 +6,10 @@ request needs `Authorization: Bearer <MCP_AUTH_TOKEN>`.
 Every tool is scoped to the customer_id it is given. The server cannot know who owns the
 ticket, so the agent graph must fill customer_id from the ticket, never from LLM output.
 
-The write tools (issue_refund, record_risk) are for the agent graph only: the LLM can propose
-an action but never call a write tool. Their logic and database engine live in
-ticketpilot_mcp/actions.py.
+The LLM can propose an action but never call a write tool: issue_refund and record_risk are for
+the agent graph, execute_approved_refund and undo_refund for the admin API. The last two take
+only the action's key and read the customer, amount and decision from the database. Their
+logic and database engine live in ticketpilot_mcp/actions.py.
 """
 
 import json
@@ -37,8 +38,11 @@ from ticketpilot_mcp.actions import (
     RecordRiskOut,
     RefundReason,
     RefundResultOut,
+    RequestedBy,
     RiskBreakdownIn,
     RiskRoute,
+    UndoRefundInput,
+    UndoResultOut,
 )
 from ticketpilot_mcp.auth import AuthConfigError, BearerAuthMiddleware, require_auth_token
 from ticketpilot_mcp.clock import now as clock_now
@@ -217,6 +221,29 @@ def build_server(
                 return await actions.record_risk(
                     session, params, auto_cap_paise=auto_refund_cap_paise
                 )
+
+    @server.tool(annotations=WRITE)
+    async def execute_approved_refund(idempotency_key: IdempotencyKey) -> RefundResultOut:
+        """Execute a refund that a person approved, once.
+
+        The decision and amount come from the approvals table. The refund rules and the risk
+        score are checked again on current data; a score above the block threshold refuses.
+        """
+        with _logged("execute_approved_refund"):
+            async with write_sessionmaker() as session:
+                return await actions.execute_approved_refund(
+                    session, idempotency_key, now=clock(), auto_cap_paise=auto_refund_cap_paise
+                )
+
+    @server.tool(annotations=WRITE)
+    async def undo_refund(
+        idempotency_key: IdempotencyKey, requested_by: RequestedBy
+    ) -> UndoResultOut:
+        """Reverse an executed refund, once. Refused if the payment changed since the refund."""
+        with _logged("undo_refund"):
+            async with write_sessionmaker() as session:
+                params = UndoRefundInput(idempotency_key=idempotency_key, requested_by=requested_by)
+                return await actions.undo_refund(session, params, now=clock())
 
     return server
 

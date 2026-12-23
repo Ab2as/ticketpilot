@@ -11,6 +11,15 @@ The agent graph calls these per action, never on the LLM's request:
    rules with the payment row locked, makes the refund and marks the audit row "executed"
    with an undo payload.
 
+Two more tools are called only by the admin API (backend/app/agents/approvals.py). They take
+the action's key and read everything else from the database, never from the caller:
+- execute_approved_refund runs a refund a person approved. The decision and any lower, edited
+  amount come from the approvals table. Under the same customer lock it re-checks the rules
+  and re-scores with current facts; a score above BLOCK_ABOVE blocks it. Unlike automatic
+  execution, a higher refund count alone does not refuse, and the auto-refund cap does not apply.
+- undo_refund puts back the refund columns saved in undo_payload, unless the payment changed
+  since, and adds its own audit row.
+
 One audit row per idempotency key. A key seen before returns the stored outcome instead of
 acting again, so retries never refund twice. Reusing a key with different parameters is an
 error. Rule violations are results (ok=False) the agent can read; misuse of the protocol
@@ -22,19 +31,21 @@ from datetime import datetime
 from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.business import Order, Payment
-from app.models.enums import ActionStatus, PaymentStatus
-from app.models.support import Action
+from app.models.business import Customer, Order, Payment
+from app.models.enums import ActionStatus, ApprovalDecision, CustomerPlan, PaymentStatus
+from app.models.support import Action, Approval
+from app.safety.risk import RiskInput, assess
 from app.safety.risk_config import AUTO_BELOW
 from ticketpilot_mcp.repository import count_recent_refunds
 from ticketpilot_mcp.schemas import _Input
 
 TOOL = "issue_refund"
+UNDO_TOOL = "undo_refund"
 
 PAYMENT_NOT_FOUND = "payment not found for this customer"
 NOT_REFUNDABLE = "payment was never charged, so it cannot be refunded"
@@ -51,6 +62,11 @@ AUTO_ABOVE_CAP = "route 'auto' is not allowed above the auto-refund cap"
 REFUND_COUNT_CHANGED = (
     "the customer was refunded again after this action was scored; it needs a person"
 )
+NOT_APPROVED = "no approved refund with this idempotency key"
+INVALID_EDIT = "the edited amount must be a positive number of paise below the proposed amount"
+BLOCKED_AT_APPROVAL = "the risk score is now above the block threshold; no refund was made"
+NOT_UNDOABLE = "no executed refund with this idempotency key"
+PAYMENT_CHANGED = "the payment changed after the refund; undo it by hand"
 # Keys of actions.risk_breakdown set by the server, never taken from the caller.
 _SCORED_COUNT_KEY = "scored_refunds_last_30_days"
 
@@ -71,6 +87,11 @@ IdempotencyKey = Annotated[
 AmountPaise = Annotated[int, Field(gt=0, le=10**12, description="Amount to refund, in paise.")]
 RefundReason = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)
+]
+RequestedBy = Annotated[
+    str,
+    StringConstraints(strip_whitespace=True, min_length=1, max_length=200),
+    Field(description="Who asked for the undo, for the audit log. Not a verified identity."),
 ]
 
 
@@ -143,6 +164,22 @@ class RecordRiskOut(BaseModel):
     route: RiskRoute
 
 
+class UndoRefundInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    idempotency_key: IdempotencyKey
+    requested_by: RequestedBy
+
+
+class UndoResultOut(BaseModel):
+    ok: bool
+    replayed: bool = Field(default=False, description="True when it was already undone.")
+    action_id: uuid.UUID
+    status: ActionStatus
+    undone_at: datetime | None = None
+    error: str | None = None
+
+
 async def issue_refund(
     session: AsyncSession, params: IssueRefundInput, *, now: datetime, auto_cap_paise: int
 ) -> RefundResultOut:
@@ -157,7 +194,7 @@ async def _dry_run(session: AsyncSession, params: IssueRefundInput) -> RefundRes
     if existing is not None:
         return await _replay(session, existing, params)
 
-    payment = await _owned_payment(session, params, lock=False)
+    payment = await _owned_payment(session, params.customer_id, params.payment_id, lock=False)
     error = _rule_violation(payment, params.amount_paise)
     action_id = uuid.uuid4()
     result = _result(
@@ -216,7 +253,7 @@ async def _execute(
         await session.commit()
         return result
 
-    payment = await _owned_payment(session, params, lock=True)
+    payment = await _owned_payment(session, params.customer_id, params.payment_id, lock=True)
     error = _rule_violation(payment, params.amount_paise)
     if error is not None or payment is None:
         action.status = ActionStatus.FAILED.value
@@ -225,26 +262,214 @@ async def _execute(
         return result
 
     result = _result(params, action.id, ActionStatus.EXECUTED, payment, None)
+    _apply_refund(action, payment, params.amount_paise, now)
+    await session.commit()
+    return result
+
+
+async def execute_approved_refund(
+    session: AsyncSession, idempotency_key: str, *, now: datetime, auto_cap_paise: int
+) -> RefundResultOut:
+    """Run a refund a person approved, once. auto_cap_paise only labels the new score."""
+    customer_id = await _customer_of(session, idempotency_key)
+    if customer_id is None:
+        raise ToolError(NOT_APPROVED)
+    await lock_customer(session, customer_id)
+    action = await _find(session, idempotency_key, lock=True)
+    if action is None:
+        raise ToolError(NOT_APPROVED)
+    params = await _approved_params(session, action)
+    if action.status == ActionStatus.EXECUTED:
+        return await _executed_replay(session, action, params)
+    if action.status in (ActionStatus.FAILED, ActionStatus.BLOCKED):
+        status = ActionStatus(action.status)
+        error = FAILED_AT_EXECUTION if status == ActionStatus.FAILED else BLOCKED_AT_APPROVAL
+        result = _result(params, action.id, status, None, error)
+        await session.commit()
+        return result.model_copy(update={"replayed": True})
+    if action.status != ActionStatus.APPROVED:
+        raise ToolError(NOT_APPROVED)
+
+    payment = await _owned_payment(session, customer_id, params.payment_id, lock=True)
+    error_now = _rule_violation(payment, params.amount_paise)
+    status = ActionStatus.FAILED
+    if error_now is None and payment is not None:
+        blocked = await _rescore(session, action, payment, params, now, auto_cap_paise)
+        status = ActionStatus.BLOCKED if blocked else ActionStatus.EXECUTED
+        error_now = BLOCKED_AT_APPROVAL if blocked else None
+    result = _result(params, action.id, status, payment, error_now)
+    if status == ActionStatus.EXECUTED and payment is not None:
+        _apply_refund(action, payment, params.amount_paise, now)
+    else:
+        action.status = status.value
+    await session.commit()
+    return result
+
+
+async def _customer_of(session: AsyncSession, key: str) -> uuid.UUID | None:
+    """The customer on a refund's audit row. Read without a lock: params never change."""
+    params = await session.scalar(
+        select(Action.params).where(Action.idempotency_key == key, Action.tool == TOOL)
+    )
+    return None if params is None else uuid.UUID(params["customer_id"])
+
+
+async def _approved_params(session: AsyncSession, action: Action) -> IssueRefundInput:
+    """The refund as approved: the stored proposal, with the reviewer's lower amount if edited."""
+    decision = (
+        await session.execute(
+            select(Approval.decision, Approval.edited_params).where(Approval.action_id == action.id)
+        )
+    ).one_or_none()
+    if decision is None or decision.decision == ApprovalDecision.REJECTED:
+        raise ToolError(NOT_APPROVED)
+    fields = action.params | {
+        "run_id": action.run_id,
+        "idempotency_key": action.idempotency_key,
+        "dry_run": False,
+    }
+    if decision.decision == ApprovalDecision.EDITED:
+        amount = (decision.edited_params or {}).get("amount_paise")
+        if type(amount) is not int or not 0 < amount < action.params["amount_paise"]:
+            raise ToolError(INVALID_EDIT)
+        fields["amount_paise"] = amount
+    try:
+        return IssueRefundInput.model_validate(fields)
+    except ValidationError:
+        raise ToolError(NOT_APPROVED) from None
+
+
+async def _rescore(
+    session: AsyncSession,
+    action: Action,
+    payment: Payment,
+    params: IssueRefundInput,
+    now: datetime,
+    auto_cap_paise: int,
+) -> bool:
+    """Score the approved refund on current facts and store it. True when it is now blocked.
+
+    The score the reviewer saw is kept under risk_breakdown["at_proposal"].
+    """
+    customer = (
+        await session.execute(
+            select(Customer.plan, Customer.lifetime_value_paise).where(
+                Customer.id == params.customer_id
+            )
+        )
+    ).one()
+    recent = await count_recent_refunds(session, params.customer_id, now=now)
+    assessment = assess(
+        RiskInput(
+            action="issue_refund",
+            amount_paise=params.amount_paise,
+            refunds_last_30_days=recent,
+            plan=CustomerPlan(customer.plan),
+            lifetime_value_paise=customer.lifetime_value_paise,
+            previously_refunded_paise=payment.refunded_amount_paise,
+        ),
+        auto_cap_paise=auto_cap_paise,
+    )
+    action.risk_breakdown = assessment.model_dump(mode="json", exclude={"score"}) | {
+        _SCORED_COUNT_KEY: recent,
+        "at_proposal": {"risk_score": action.risk_score, **(action.risk_breakdown or {})},
+    }
+    action.risk_score = assessment.score
+    return assessment.route == "blocked"
+
+
+async def undo_refund(
+    session: AsyncSession, params: UndoRefundInput, *, now: datetime
+) -> UndoResultOut:
+    """Reverse an executed refund, once, if nothing touched the payment since."""
+    customer_id = await _customer_of(session, params.idempotency_key)
+    if customer_id is None:
+        raise ToolError(NOT_UNDOABLE)
+    await lock_customer(session, customer_id)
+    action = await _find(session, params.idempotency_key, lock=True)
+    if action is not None and action.status == ActionStatus.UNDONE:
+        result = UndoResultOut(
+            ok=True,
+            replayed=True,
+            action_id=action.id,
+            status=ActionStatus.UNDONE,
+            undone_at=action.undone_at,
+        )
+        await session.commit()
+        return result
+    if action is None or action.status != ActionStatus.EXECUTED or action.undo_payload is None:
+        raise ToolError(NOT_UNDOABLE)
+
+    undo = action.undo_payload
+    payment_id = uuid.UUID(undo["payment_id"])
+    payment = await _owned_payment(session, customer_id, payment_id, lock=True)
+    if payment is None or not _unchanged_since(action, payment):
+        result = UndoResultOut(
+            ok=False, action_id=action.id, status=ActionStatus.EXECUTED, error=PAYMENT_CHANGED
+        )
+        await session.commit()
+        return result
+
+    previous_at = undo["previous_refunded_at"]
+    payment.refunded_amount_paise = undo["previous_refunded_amount_paise"]
+    payment.refunded_at = datetime.fromisoformat(previous_at) if previous_at else None
+    payment.status = undo["previous_status"]
+    action.status = ActionStatus.UNDONE.value
+    action.undone_at = now
+    session.add(
+        Action(
+            run_id=action.run_id,
+            tool=UNDO_TOOL,
+            idempotency_key=f"undo:{action.id}",
+            params={
+                "action_id": str(action.id),
+                "customer_id": str(customer_id),
+                "payment_id": undo["payment_id"],
+                "amount_paise": undo["amount_paise"],
+                "requested_by_unverified": params.requested_by,
+            },
+            status=ActionStatus.EXECUTED.value,
+            executed_at=now,
+        )
+    )
+    result = UndoResultOut(ok=True, action_id=action.id, status=ActionStatus.UNDONE, undone_at=now)
+    await session.commit()
+    return result
+
+
+def _unchanged_since(action: Action, payment: Payment) -> bool:
+    """Whether the payment's refund columns are exactly what this action left behind."""
+    undo = action.undo_payload or {}
+    refunded = undo["previous_refunded_amount_paise"] + undo["amount_paise"]
+    return (payment.refunded_amount_paise, payment.refunded_at, payment.status) == (
+        refunded,
+        action.executed_at,
+        _status_after_refund(payment, refunded),
+    )
+
+
+def _status_after_refund(payment: Payment, refunded_paise: int) -> str:
+    if refunded_paise == payment.amount_paise:
+        return PaymentStatus.REFUNDED.value
+    return PaymentStatus.PARTIALLY_REFUNDED.value
+
+
+def _apply_refund(action: Action, payment: Payment, amount_paise: int, now: datetime) -> None:
+    """The refund itself, with what undo_refund needs. Both rows must be locked."""
     action.undo_payload = {
         "payment_id": str(payment.id),
-        "amount_paise": params.amount_paise,
+        "amount_paise": amount_paise,
         "previous_refunded_amount_paise": payment.refunded_amount_paise,
         "previous_refunded_at": (
             payment.refunded_at.isoformat() if payment.refunded_at is not None else None
         ),
         "previous_status": payment.status,
     }
-    payment.refunded_amount_paise += params.amount_paise
+    payment.refunded_amount_paise += amount_paise
     payment.refunded_at = now
-    payment.status = (
-        PaymentStatus.REFUNDED.value
-        if payment.refunded_amount_paise == payment.amount_paise
-        else PaymentStatus.PARTIALLY_REFUNDED.value
-    )
+    payment.status = _status_after_refund(payment, payment.refunded_amount_paise)
     action.status = ActionStatus.EXECUTED.value
     action.executed_at = now
-    await session.commit()
-    return result
 
 
 async def _find(session: AsyncSession, key: str, *, lock: bool = False) -> Action | None:
@@ -256,13 +481,13 @@ async def _find(session: AsyncSession, key: str, *, lock: bool = False) -> Actio
 
 
 async def _owned_payment(
-    session: AsyncSession, params: IssueRefundInput, *, lock: bool
+    session: AsyncSession, customer_id: uuid.UUID, payment_id: uuid.UUID, *, lock: bool
 ) -> Payment | None:
     """The payment, only if it belongs to the customer. Someone else's looks like a missing one."""
     stmt = (
         select(Payment)
         .join(Order, Payment.order_id == Order.id)
-        .where(Payment.id == params.payment_id, Order.customer_id == params.customer_id)
+        .where(Payment.id == payment_id, Order.customer_id == customer_id)
     )
     if lock:
         stmt = stmt.with_for_update(of=Payment)
@@ -411,28 +636,37 @@ async def _replay(
     _require_same_action(action, params)
     status = ActionStatus(action.status)
     if status == ActionStatus.EXECUTED and action.undo_payload is not None:
-        payment = await _owned_payment(session, params, lock=False)
-        before = (
-            payment.amount_paise - action.undo_payload["previous_refunded_amount_paise"]
-            if payment is not None
-            else None
-        )
-        result = RefundResultOut(
-            ok=True,
-            dry_run=params.dry_run,
-            replayed=True,
-            action_id=action.id,
-            status=status,
-            payment_id=params.payment_id,
-            amount_paise=params.amount_paise,
-            refundable_before_paise=before,
-            refundable_after_paise=before - params.amount_paise if before is not None else None,
-        )
-    else:
-        stored = dict(action.dry_run_result or {})
-        if status == ActionStatus.FAILED and stored.get("ok"):
-            stored |= {"ok": False, "error": FAILED_AT_EXECUTION, "refundable_after_paise": None}
-        stored |= {"status": status, "action_id": action.id, "replayed": True}
-        result = RefundResultOut.model_validate(stored | {"dry_run": params.dry_run})
+        return await _executed_replay(session, action, params)
+    stored = dict(action.dry_run_result or {})
+    if status == ActionStatus.FAILED and stored.get("ok"):
+        stored |= {"ok": False, "error": FAILED_AT_EXECUTION, "refundable_after_paise": None}
+    stored |= {"status": status, "action_id": action.id, "replayed": True}
+    result = RefundResultOut.model_validate(stored | {"dry_run": params.dry_run})
     await session.commit()  # releases the row lock taken by _execute
+    return result
+
+
+async def _executed_replay(
+    session: AsyncSession, action: Action, params: IssueRefundInput
+) -> RefundResultOut:
+    """What an executed refund did, from its undo payload (a reviewer may have lowered it)."""
+    undo = action.undo_payload or {}
+    payment = await _owned_payment(session, params.customer_id, params.payment_id, lock=False)
+    before = (
+        payment.amount_paise - undo["previous_refunded_amount_paise"]
+        if payment is not None
+        else None
+    )
+    result = RefundResultOut(
+        ok=True,
+        dry_run=params.dry_run,
+        replayed=True,
+        action_id=action.id,
+        status=ActionStatus.EXECUTED,
+        payment_id=params.payment_id,
+        amount_paise=undo["amount_paise"],
+        refundable_before_paise=before,
+        refundable_after_paise=before - undo["amount_paise"] if before is not None else None,
+    )
+    await session.commit()  # releases the locks
     return result
