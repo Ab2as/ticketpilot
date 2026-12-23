@@ -275,6 +275,8 @@ async def test_escalate_goes_to_human(draft: str) -> None:
         "[" + review_step("escalate") + "]",
         '{"verdict": "escalate", "feedback": "\\ud800"}',
         '{"verdict": "escalate", "verdict": "approve"}',
+        "{'verdict': 'escalate'}",
+        review_step("Escalate."),
     ],
 )
 async def test_untidy_escalate_is_final_and_not_asked_again(answer: str) -> None:
@@ -308,6 +310,24 @@ async def test_bad_review_twice_goes_to_human(bad: str) -> None:
     _assert_handed_over(result, tools, "reviewer_failed")
     assert len(llm.calls) == 4
     assert llm.calls[3][-1].content == INVALID_REVIEW_FEEDBACK
+
+
+@pytest.mark.parametrize(
+    "objection",
+    [review_step("revise"), review_step("Revise", "x" * 1001), "{'verdict': 'revise'}"],
+)
+async def test_badly_formatted_revise_cannot_be_corrected_into_an_approve(objection: str) -> None:
+    tools = RefundTools()
+
+    result = await _run(FakeLLM([triage_step(), PROPOSE, objection, review_step()]), tools)
+
+    _assert_handed_over(result, tools, "reviewer_failed")
+
+
+async def test_badly_formatted_revise_can_be_corrected_into_a_valid_revise() -> None:
+    script = [triage_step(), PROPOSE, review_step("revise"), REVISE, PROPOSE, review_step()]
+
+    assert (await _run(FakeLLM(script))).outcome == "action_executed"
 
 
 async def test_bad_review_once_is_corrected() -> None:
@@ -435,7 +455,7 @@ async def test_oversized_review_input_goes_to_human_without_asking_the_reviewer(
 
 
 async def test_review_input_exactly_at_the_limit_is_reviewed_and_one_less_is_not() -> None:
-    body = "x" * 4000
+    body = "x" * 6000
     probe = FakeLLM([triage_step(), PROPOSE, review_step()])
     await _run(probe, body=body)
     needed = estimate_tokens(probe.calls[2]) + OUTPUT_RESERVE_TOKENS
@@ -497,3 +517,8 @@ def test_llm_model_reviewer_is_unset_by_default(monkeypatch: Any) -> None:
     settings = Settings(database_url="postgresql+asyncpg://unused/unused", _env_file=None)  # type: ignore[call-arg]
 
     assert settings.llm_model_reviewer is None
+
+
+def test_context_window_too_small_for_any_review_is_refused_at_startup() -> None:
+    with pytest.raises(ValueError, match="llm_context_tokens"):
+        Settings(database_url="postgresql+asyncpg://unused/unused", llm_context_tokens=4096)

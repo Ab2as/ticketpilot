@@ -24,7 +24,8 @@ OUTPUT_RESERVE_TOKENS = 1024
 MESSAGE_OVERHEAD_TOKENS = 16
 
 # An escalate verdict anywhere in the raw answer, whatever is wrong with the rest of it.
-_ESCALATE = re.compile(r'"verdict"\s*:\s*"\s*escalate\s*"', re.IGNORECASE)
+_ESCALATE = re.compile(r"""["']verdict["']\s*:\s*["']\s*escalate\b""", re.IGNORECASE)
+_REVISE = re.compile(r"""["']verdict["']\s*:\s*["']\s*revise\b""", re.IGNORECASE)
 
 Verdict = Literal["approve", "revise", "escalate"]
 ReviewFailure = Literal["reviewer_failed", "review_input_too_large"]
@@ -107,6 +108,7 @@ async def run_review(
         ),
     ]
     run = ReviewRun()
+    objected = False
     for _ in range(MAX_REVIEW_CORRECTIONS + 1):
         if estimate_tokens(messages) + OUTPUT_RESERVE_TOKENS > settings.llm_context_tokens:
             # Too long to be read in full: a person looks instead of cutting anything.
@@ -122,11 +124,15 @@ async def run_review(
         try:
             output = parse_review(response.text)
         except (ValueError, ValidationError):
+            objected = objected or _REVISE.search(response.text) is not None
             messages = [
                 *messages,
                 ChatMessage(role="assistant", content=response.text),
                 ChatMessage(role="user", content=INVALID_REVIEW_FEEDBACK),
             ]
             continue
+        if objected and output.verdict == "approve":
+            # Asked only to fix the format, it dropped its objection: not a review to trust.
+            break
         return run.model_copy(update={"output": output})
     return run.model_copy(update={"failure": "reviewer_failed"})

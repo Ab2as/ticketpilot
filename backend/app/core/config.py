@@ -31,8 +31,8 @@ class Settings(BaseSettings):
     llm_model_reviewer: str | None = None
     # Context window requested on every LLM call. The reviewer refuses input that may not fit.
     # Must not be larger than what any configured model supports: the provider would lower it
-    # without an error.
-    llm_context_tokens: int = Field(default=16_384, ge=4096)
+    # without an error. Below the minimum the reviewer's own prompt leaves no room for a ticket.
+    llm_context_tokens: int = Field(default=16_384, ge=8192)
 
     # MCP server (mcp_server/). Allowed Host headers guard the HTTP endpoint against DNS rebinding.
     mcp_host: str = "127.0.0.1"
