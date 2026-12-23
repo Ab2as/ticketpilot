@@ -369,3 +369,26 @@ async def test_llm_calling_record_risk_directly_is_refused() -> None:
 
     assert _calls_to(tools, "record_risk") == []
     assert any(s["type"] == "tool_rejected" for s in result.steps)
+
+
+@pytest.mark.parametrize("tool", ["execute_approved_refund", "undo_refund"])
+async def test_llm_calling_an_admin_tool_is_refused(tool: str) -> None:
+    step = tool_step(tool, idempotency_key=f"{RUN_ID}:0", requested_by="x")
+    tools = RefundTools()
+
+    result = await _run(FakeLLM([triage_step(), step, REPLY]), tools)
+
+    assert _calls_to(tools, tool) == []
+    [rejected] = [s for s in result.steps if s["type"] == "tool_rejected"]
+    assert rejected["tool"] == tool
+    assert "Unknown tool" not in rejected["error"]  # refused as a write tool, by name
+
+
+async def test_llm_cannot_propose_an_admin_tool() -> None:
+    bad = propose_refund_step(PAYMENT_ID, 500).replace('"issue_refund"', '"undo_refund"')
+    tools = RefundTools()
+
+    result = await _run(FakeLLM([triage_step(), bad, REPLY]), tools)
+
+    assert tools.calls == []
+    assert "invalid_output" in [s["type"] for s in result.steps]

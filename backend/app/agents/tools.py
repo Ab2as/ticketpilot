@@ -48,8 +48,11 @@ READ_TOOLS: dict[str, type[_ToolArgs]] = {
     "search_kb": SearchKbArgs,
 }
 
-# Write tools on the MCP server. Only the graph calls them, never on the LLM's request.
-WRITE_TOOLS: frozenset[str] = frozenset({"issue_refund", "record_risk"})
+# Write tools on the MCP server, never called on the LLM's request: the graph calls the first
+# two, the admin API (app/agents/approvals.py) the other two.
+WRITE_TOOLS: frozenset[str] = frozenset(
+    {"issue_refund", "record_risk", "execute_approved_refund", "undo_refund"}
+)
 
 
 class ToolArgsError(ValueError):
