@@ -39,6 +39,9 @@ class Settings(BaseSettings):
     # Where the API's agent reaches the MCP server (in Docker: http://mcp-server:8001/mcp).
     mcp_url: str = "http://127.0.0.1:8001/mcp"
     mcp_tool_timeout_seconds: float = Field(default=10.0, gt=0)
+    # Bearer token for the admin endpoints (app/core/admin_auth.py). Optional here because the
+    # MCP server and scripts load these settings too; the API refuses to start without one.
+    admin_api_token: SecretStr | None = None
     # Demo clock. The seed data is fixed around 2026-12-01 (seed.data.ANCHOR), so time-window
     # counts such as get_customer's refunds_last_30_days would drift as real time passes. Set
     # REFERENCE_NOW to the anchor to keep the seeded demo consistent. Unset (the default) means
