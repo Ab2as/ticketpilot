@@ -362,7 +362,7 @@ def _build_graph(
             event = {"type": "risk_scored", **assessment.model_dump(mode="json")}
             state = {**state, "steps": await record(state, event)}
             args = record_risk_args(
-                assessment, customer_id=ticket.customer_id, run_id=run_id, index=index
+                assessment, inputs, customer_id=ticket.customer_id, run_id=run_id, index=index
             )
             recorded = await call_with_retries("record_risk", args)
             if recorded is None:

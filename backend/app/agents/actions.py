@@ -84,8 +84,15 @@ def risk_input(proposal: RefundProposal, customer: Any, dry_run: Any) -> RiskInp
 
 
 def record_risk_args(
-    assessment: RiskAssessment, *, customer_id: uuid.UUID, run_id: uuid.UUID, index: int
+    assessment: RiskAssessment,
+    inputs: RiskInput,
+    *,
+    customer_id: uuid.UUID,
+    run_id: uuid.UUID,
+    index: int,
 ) -> dict[str, Any]:
+    """refunds_last_30_days lets the MCP server refuse execution if the customer was
+    refunded again after scoring."""
     return {
         "customer_id": str(customer_id),
         "run_id": str(run_id),
@@ -96,4 +103,5 @@ def record_risk_args(
             "route_reasons": assessment.route_reasons,
         },
         "route": assessment.route,
+        "refunds_last_30_days": inputs.refunds_last_30_days,
     }

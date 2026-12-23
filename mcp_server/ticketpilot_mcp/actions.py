@@ -6,7 +6,8 @@ The agent graph calls these per action, never on the LLM's request:
 2. record_risk stores the graph's risk score and route on that row: "auto" keeps it
    "proposed", "approval" makes it "pending_approval", "blocked" makes it "blocked".
 3. issue_refund(dry_run=False) with the same idempotency key runs only for a row scored
-   "auto" below the approval threshold and not above the auto-refund cap. It re-checks the
+   "auto" below the approval threshold and not above the auto-refund cap. Under a per-customer
+   lock it recounts the customer's recent refunds (lock_and_recount_refunds), re-checks the
    rules with the payment row locked, makes the refund and marks the audit row "executed"
    with an undo payload.
 
@@ -21,8 +22,8 @@ from datetime import datetime
 from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import BaseModel, Field, StringConstraints
-from sqlalchemy import select
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -30,6 +31,7 @@ from app.models.business import Order, Payment
 from app.models.enums import ActionStatus, PaymentStatus
 from app.models.support import Action
 from app.safety.risk_config import AUTO_BELOW
+from ticketpilot_mcp.repository import count_recent_refunds
 from ticketpilot_mcp.schemas import _Input
 
 TOOL = "issue_refund"
@@ -46,6 +48,11 @@ NO_PROPOSED_ACTION = "no proposed action with this idempotency key for this run 
 NOT_WAITING_FOR_SCORE = "action was already scored or not waiting for a score"
 AUTO_NEEDS_LOW_SCORE = f"route 'auto' needs a risk score below {AUTO_BELOW}"
 AUTO_ABOVE_CAP = "route 'auto' is not allowed above the auto-refund cap"
+REFUND_COUNT_CHANGED = (
+    "the customer was refunded again after this action was scored; it needs a person"
+)
+# Keys of actions.risk_breakdown set by the server, never taken from the caller.
+_SCORED_COUNT_KEY = "scored_refunds_last_30_days"
 
 RiskRoute = Literal["auto", "approval", "blocked"]
 _HELD_STATUS: dict[str, ActionStatus] = {
@@ -99,12 +106,34 @@ class RefundResultOut(BaseModel):
     error: str | None = None
 
 
+class RiskFactorIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    factor: str = Field(min_length=1, max_length=64)
+    points: int = Field(ge=-100, le=100)
+    detail: str = Field(default="", max_length=200)
+
+
+class RiskBreakdownIn(BaseModel):
+    """What the graph may store as a score's breakdown. Size-limited; unknown keys refused."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    factors: list[RiskFactorIn] = Field(max_length=10)
+    route_reasons: list[Annotated[str, StringConstraints(max_length=64)]] = Field(
+        default=[], max_length=5
+    )
+
+
 class RecordRiskInput(_Input):
     run_id: uuid.UUID
     idempotency_key: IdempotencyKey
     risk_score: int = Field(ge=0, le=100)
-    risk_breakdown: dict[str, Any]
+    risk_breakdown: RiskBreakdownIn
     route: RiskRoute
+    # The customer's refunds_last_30_days the score was computed with; execution refuses if
+    # the recount is higher.
+    refunds_last_30_days: int = Field(ge=0)
 
 
 class RecordRiskOut(BaseModel):
@@ -178,6 +207,13 @@ async def _execute(
         raise ToolError(DRY_RUN_REQUIRED)
     if not _cleared_for_auto(action, auto_cap_paise):
         raise ToolError(NOT_CLEARED)
+
+    stale = await lock_and_recount_refunds(session, action, params.customer_id, now=now)
+    if stale is not None:
+        action.status = ActionStatus.FAILED.value
+        result = _result(params, action.id, ActionStatus.FAILED, None, stale)
+        await session.commit()
+        return result
 
     payment = await _owned_payment(session, params, lock=True)
     error = _rule_violation(payment, params.amount_paise)
@@ -275,6 +311,28 @@ def _result(
     )
 
 
+async def lock_and_recount_refunds(
+    session: AsyncSession, action: Action, customer_id: uuid.UUID, *, now: datetime
+) -> str | None:
+    """Serialize refunds per customer, then check the score is still based on current facts.
+
+    Takes a transaction-scoped advisory lock on the customer, held until the caller commits
+    or rolls back, so the refund and its audit row are committed before the next refund for
+    this customer recounts. Returns REFUND_COUNT_CHANGED when the customer now has more
+    recent refunds than the action was scored with (or no scored count is stored), else None.
+
+    Used by every path that executes a scored refund: automatic execution now, approval later.
+    """
+    await session.execute(
+        select(func.pg_advisory_xact_lock(func.hashtextextended(str(customer_id), 0)))
+    )
+    scored = (action.risk_breakdown or {}).get(_SCORED_COUNT_KEY)
+    current = await count_recent_refunds(session, customer_id, now=now)
+    if not isinstance(scored, int) or current > scored:
+        return REFUND_COUNT_CHANGED
+    return None
+
+
 def _cleared_for_auto(action: Action, auto_cap_paise: int) -> bool:
     """Scored by record_risk with route auto, below the approval threshold and the cap."""
     route = (action.risk_breakdown or {}).get("route")
@@ -302,7 +360,10 @@ async def record_risk(
         raise ToolError(NO_PROPOSED_ACTION)
     if params.route == "auto" and action.params["amount_paise"] > auto_cap_paise:
         raise ToolError(AUTO_ABOVE_CAP)
-    breakdown = params.risk_breakdown | {"route": params.route}
+    breakdown = params.risk_breakdown.model_dump(mode="json") | {
+        "route": params.route,
+        _SCORED_COUNT_KEY: params.refunds_last_30_days,
+    }
     result = RecordRiskOut(
         action_id=action.id,
         status=_HELD_STATUS[params.route],

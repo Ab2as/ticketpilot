@@ -256,6 +256,7 @@ async def test_needs_approval_stops_the_run_without_executing() -> None:
     assert [a["dry_run"] for a in _refund_calls(tools)] == [True]
     [record] = _calls_to(tools, "record_risk")
     assert (record["risk_score"], record["route"]) == (40, "approval")
+    assert record["refunds_last_30_days"] == 2  # the count the score used, for the recount
     assert result.outcome == "awaiting_approval"
     assert result.reason == "risk_needs_approval"
     assert len(llm.calls) == 2  # triage + the proposal: no reply drafted after holding

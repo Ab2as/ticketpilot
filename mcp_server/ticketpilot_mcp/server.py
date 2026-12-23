@@ -18,7 +18,7 @@ import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime
-from typing import Annotated, Any
+from typing import Annotated
 
 import uvicorn
 from mcp.server.mcpserver import MCPServer
@@ -37,6 +37,7 @@ from ticketpilot_mcp.actions import (
     RecordRiskOut,
     RefundReason,
     RefundResultOut,
+    RiskBreakdownIn,
     RiskRoute,
 )
 from ticketpilot_mcp.auth import AuthConfigError, BearerAuthMiddleware, require_auth_token
@@ -192,13 +193,15 @@ def build_server(
         run_id: uuid.UUID,
         idempotency_key: IdempotencyKey,
         risk_score: Annotated[int, Field(ge=0, le=100)],
-        risk_breakdown: dict[str, Any],
+        risk_breakdown: RiskBreakdownIn,
         route: RiskRoute,
+        refunds_last_30_days: Annotated[int, Field(ge=0)],
     ) -> RecordRiskOut:
         """Store the risk score and route of a proposed action (after its dry run).
 
         approval holds it as pending_approval, blocked as blocked; only auto, with a score
         below the approval threshold, lets issue_refund(dry_run=false) execute it.
+        refunds_last_30_days is the count the score used; execution refuses if it grew.
         """
         with _logged("record_risk"):
             async with write_sessionmaker() as session:
@@ -209,6 +212,7 @@ def build_server(
                     risk_score=risk_score,
                     risk_breakdown=risk_breakdown,
                     route=route,
+                    refunds_last_30_days=refunds_last_30_days,
                 )
                 return await actions.record_risk(
                     session, params, auto_cap_paise=auto_refund_cap_paise
