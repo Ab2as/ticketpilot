@@ -5,6 +5,7 @@ test_refunds.py and test_approved_refunds.py switch this rule off to test the ot
 
 import uuid
 from collections.abc import AsyncIterator, Iterator
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -23,6 +24,7 @@ from test_refunds import (
 
 from app.models.business import Order, Payment
 from app.models.enums import ActionStatus
+from app.models.support import Action
 from seed.data import ANCHOR, DEMO_CUSTOMERS
 from tests.db import migrate, seed, temporary_database
 from ticketpilot_mcp import actions
@@ -212,3 +214,40 @@ async def test_a_refused_dry_run_says_nothing_about_duplicates(writer: Sessions)
             session, unknown.customer_id, unknown.payment_id, lock=False
         )
         assert await actions._is_confirmed_duplicate(session, payment, AMOUNT) is False
+
+
+@pytest.mark.parametrize("decision", [ActionStatus.UNDONE, ActionStatus.REJECTED])
+@pytest.mark.parametrize("retried", ["same charge", "other charge of the pair"])
+async def test_a_refund_a_person_undid_or_rejected_is_not_made_again_automatically(
+    owner: Sessions, writer: Sessions, decision: ActionStatus, retried: str
+) -> None:
+    case, other = await _order_with(owner, _charge(), _charge())
+    params = _params(case, amount_paise=AMOUNT)
+    await _refund(writer, params)
+    if decision == ActionStatus.UNDONE:
+        await _record_risk(writer, params)
+        await _refund(writer, _params(case, amount_paise=AMOUNT, dry_run=False))
+        undo = actions.UndoRefundInput(
+            idempotency_key=params.idempotency_key, requested_by="a person"
+        )
+        async with writer() as session:
+            assert (await actions.undo_refund(session, undo, now=ANCHOR)).ok
+    else:
+        async with owner() as session:
+            await session.execute(
+                update(Action)
+                .where(Action.idempotency_key == params.idempotency_key)
+                .values(status=ActionStatus.REJECTED.value)
+            )
+            await session.commit()
+
+    async with owner() as session:
+        run_id = await _new_run(session, CUSTOMER)  # the customer writes in again
+    target = case if retried == "same charge" else other
+    again = _params(replace(target, run_id=run_id), amount_paise=AMOUNT)
+    dry = await _refund(writer, again)
+
+    assert dry.ok and dry.confirmed_duplicate is False  # a person can still approve it
+    with pytest.raises(ToolError, match=actions.AUTO_NEEDS_DUPLICATE):
+        await _record_risk(writer, again)
+    assert (await _payment(owner, target.payment_id)).refunded_amount_paise == 0

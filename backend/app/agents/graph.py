@@ -13,6 +13,7 @@ Safety in code, not only in the prompt:
 - triage output is advisory only (see app/agents/triage.py): it is context for the resolver,
   never used for authorization, for customer_id or alone to allow an action;
 - only the read tools in READ_TOOLS can be called, with validated arguments;
+- an order_id or payment_id is refused unless an earlier tool result of the run contained it;
 - the reviewer (app/agents/reviewer.py) can only make a run stricter: its "approve" leads to
   act, which runs every check below and never sees the verdict;
 - the LLM can only propose a write action; the act node calls the write tool, first as a
@@ -48,7 +49,7 @@ from app.agents.actions import (
     risk_input,
 )
 from app.agents.decision import RESOLVER_SCHEMA, parse_decision
-from app.agents.llm_calls import complete_with_retries, invalid_answer_feedback
+from app.agents.llm_calls import clean_name, complete_with_retries, invalid_answer_feedback
 from app.agents.mcp_client import ToolClient, ToolResult, ToolUnavailableError
 from app.agents.prompts.resolver import (
     ACTION_CLAIM_FEEDBACK,
@@ -60,7 +61,7 @@ from app.agents.prompts.resolver import (
 from app.agents.prompts.reviewer import revise_message
 from app.agents.replies import AWAITING_APPROVAL_REPLY, NEEDS_HUMAN_REPLY, refund_reply
 from app.agents.reviewer import run_review
-from app.agents.tools import ToolArgsError, build_tool_args
+from app.agents.tools import ToolArgsError, build_tool_args, require_seen_ids
 from app.agents.triage import TriageResult, run_triage
 from app.core.config import Settings
 from app.core.llm import ChatMessage, LLMProvider
@@ -274,21 +275,31 @@ def _build_graph(
                 )
             return {**update, "proposal": None, "reply": reply, "next": "review"}
 
-        if decision.action == "propose":
+        async def reject(event: dict[str, Any], feedback: str) -> dict[str, Any]:
+            """Tell the model why; it may try again until agent_max_steps."""
+            message = ChatMessage(role="user", content=feedback)
+            return {
+                **update,
+                "steps": await record(merged, event),
+                "messages": [*merged["messages"], message],
+                "next": "agent",
+            }
+
+        if decision.proposal is not None and decision.action == "propose":
+            try:
+                require_seen_ids(decision.proposal.model_dump(mode="json"), merged["steps"])
+            except ToolArgsError as exc:
+                event = {"type": "proposal_rejected", "error": str(exc)}
+                return await reject(event, f"Proposal rejected: {exc}")
             return {**update, "proposal": decision.proposal, "reply": None, "next": "review"}
 
         tool = decision.tool or ""
         try:
             args = build_tool_args(tool, decision.args, ticket.customer_id)
+            require_seen_ids(args, merged["steps"])
         except ToolArgsError as exc:
-            steps = await record(merged, {"type": "tool_rejected", "tool": tool, "error": str(exc)})
-            feedback = ChatMessage(role="user", content=f"Tool call rejected: {exc}")
-            return {
-                **update,
-                "steps": steps,
-                "messages": [*merged["messages"], feedback],
-                "next": "agent",
-            }
+            event = {"type": "tool_rejected", "tool": clean_name(tool), "error": str(exc)}
+            return await reject(event, f"Tool call rejected: {exc}")
         return {**update, "pending": {"tool": tool, "args": args}, "next": "tools"}
 
     async def review(state: _State) -> dict[str, Any]:

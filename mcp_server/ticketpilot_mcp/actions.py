@@ -37,7 +37,7 @@ from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
-from sqlalchemy import func, select
+from sqlalchemy import String, cast, func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -540,6 +540,9 @@ async def _is_confirmed_duplicate(
     The whole, untouched charge is refunded, the same order has another untouched charge of the
     same amount, and the order is still paid in full afterwards (two equal part payments are not
     a duplicate). After one of a pair is refunded, the other is no longer a duplicate.
+
+    False too once a person undid or rejected a refund on the order: asking again must not
+    override them.
     """
     if (
         payment is None
@@ -559,7 +562,7 @@ async def _is_confirmed_duplicate(
         )
         .limit(1)
     )
-    if other is None:
+    if other is None or await _person_refused_refund(session, payment.order_id):
         return False
     order_amount = await session.scalar(
         select(Order.amount_paise).where(Order.id == payment.order_id)
@@ -570,6 +573,21 @@ async def _is_confirmed_duplicate(
         )
     )
     return order_amount is not None and int(paid or 0) - amount_paise >= order_amount
+
+
+async def _person_refused_refund(session: AsyncSession, order_id: uuid.UUID) -> bool:
+    """Whether a person undid or rejected a refund of any payment on this order."""
+    payment_ids = select(cast(Payment.id, String)).where(Payment.order_id == order_id)
+    refused = await session.scalar(
+        select(Action.id)
+        .where(
+            Action.tool == TOOL,
+            Action.status.in_((ActionStatus.UNDONE.value, ActionStatus.REJECTED.value)),
+            Action.params["payment_id"].astext.in_(payment_ids),
+        )
+        .limit(1)
+    )
+    return refused is not None
 
 
 def _result(

@@ -10,7 +10,9 @@ app/agents/actions.py), and the graph decides whether to call the write tool.
 import uuid
 from typing import Annotated, Any
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+
+from app.agents.llm_calls import clean_name, describe_problems
 
 
 class _ToolArgs(BaseModel):
@@ -55,8 +57,19 @@ WRITE_TOOLS: frozenset[str] = frozenset(
 )
 
 
+# Where each id may come from: tool -> (list in its result, field of each item).
+_ID_SOURCES: dict[str, dict[str, tuple[str, str]]] = {
+    "order_id": {"get_orders": ("orders", "id"), "get_payments": ("payments", "order_id")},
+    "payment_id": {"get_payments": ("payments", "id")},
+}
+
+
 class ToolArgsError(ValueError):
-    """The LLM asked for a tool that does not exist or gave invalid arguments."""
+    """The LLM asked for a tool that does not exist or gave arguments it may not use.
+
+    The message goes back to the LLM and into the run's steps, so it never repeats the LLM's
+    own text except for cleaned, shortened names.
+    """
 
 
 def build_tool_args(tool: str, llm_args: dict[str, Any], customer_id: uuid.UUID) -> dict[str, Any]:
@@ -68,13 +81,46 @@ def build_tool_args(tool: str, llm_args: dict[str, Any], customer_id: uuid.UUID)
         )
     model = READ_TOOLS.get(tool)
     if model is None:
-        raise ToolArgsError(f"Unknown tool {tool!r}. Allowed: {', '.join(READ_TOOLS)}.")
+        raise ToolArgsError(f"Unknown tool '{clean_name(tool)}'. Allowed: {', '.join(READ_TOOLS)}.")
     args = {k: v for k, v in llm_args.items() if k != "customer_id"}
     try:
         validated = model.model_validate(args)
-    except ValueError as exc:
-        raise ToolArgsError(f"Invalid arguments for {tool}: {exc}") from exc
+    except ValidationError as exc:
+        raise ToolArgsError(f"Invalid arguments for {tool}: {describe_problems(exc)}") from exc
     return {
         "customer_id": str(customer_id),
         **validated.model_dump(mode="json", exclude_unset=True),
     }
+
+
+def _ids_in_results(field: str, steps: list[dict[str, Any]]) -> set[str]:
+    """The ids of this kind in the run's successful tool results, from their own field only.
+
+    Not a text search: an id inside an article or an item name does not count.
+    """
+    ids: set[str] = set()
+    for step in steps:
+        source = _ID_SOURCES[field].get(step.get("tool", ""))
+        data = step.get("data")  # missing when the tool returned an error
+        if step["type"] != "tool_result" or source is None or not isinstance(data, dict):
+            continue
+        list_name, id_name = source
+        items = data.get(list_name)
+        if isinstance(items, list):
+            ids |= {str(i[id_name]) for i in items if isinstance(i, dict) and id_name in i}
+    return ids
+
+
+def require_seen_ids(values: dict[str, Any], steps: list[dict[str, Any]]) -> None:
+    """Refuse an order_id or payment_id that no earlier tool result of this run contained.
+
+    The MCP server already refuses other customers' ids; this stops guessed ones and ones
+    copied from the ticket. values must be validated, so that ids are in their standard form.
+    """
+    for field, sources in _ID_SOURCES.items():
+        value = values.get(field)
+        if value is not None and value not in _ids_in_results(field, steps):
+            raise ToolArgsError(
+                f"this {field} is not in any tool result of this run. Never guess an id or take "
+                f"it from the ticket: get it from {' or '.join(sources)} first."
+            )

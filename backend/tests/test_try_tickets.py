@@ -111,9 +111,11 @@ def test_tools_called_marks_failed_calls() -> None:
         GOT_ORDERS,
         {"type": "tool_call", "tool": "search_kb"},
         {"type": "tool_rejected", "tool": "issue_refund", "error": "x"},
+        {"type": "proposal_rejected", "error": "x"},
     ]
     assert try_tickets.tools_called(steps) == [
         "get_payments (failed)", "get_orders", "search_kb (failed)", "issue_refund (rejected)",
+        "proposal (rejected)",
     ]  # fmt: skip
 
 

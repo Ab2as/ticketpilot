@@ -2,7 +2,18 @@ from collections.abc import Iterator
 
 import pytest
 
+from app.agents import graph
 from tests.db import migrate, seed, temporary_database
+
+
+@pytest.fixture
+def seen_ids_rule_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    """For tests about later steps, which use an id without looking it up first.
+
+    The rule itself is tested, switched on, in tests/agents/test_tool_checks.py and in
+    mcp_server/tests/test_risk_flow.py.
+    """
+    monkeypatch.setattr(graph, "require_seen_ids", lambda values, steps: None)
 
 
 @pytest.fixture
