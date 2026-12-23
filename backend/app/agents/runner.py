@@ -7,13 +7,15 @@ import traceback
 import uuid
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agents.events import RunEventBus
-from app.agents.graph import NEEDS_HUMAN_REPLY, AgentResult, TicketContext, run_resolver
+from app.agents.graph import AgentResult, TicketContext, run_resolver
 from app.agents.mcp_client import McpConfigError, McpToolClient, ToolClient, ToolUnavailableError
+from app.agents.replies import NEEDS_HUMAN_REPLY
 from app.core.config import Settings
 from app.core.llm import LLMProvider
 from app.models.enums import TicketStatus
@@ -210,9 +212,12 @@ class AgentRunner:
                 ticket.category = result.triage.category.value
                 ticket.priority = result.triage.priority.value
             # A draft waits for a person to send it; an action held by the risk gate waits for
-            # approval; a handover goes to the human queue.
+            # approval; an executed action resolves the ticket; a handover goes to the human queue.
             ticket.status = {
                 "replied": TicketStatus.IN_PROGRESS,
                 "awaiting_approval": TicketStatus.AWAITING_APPROVAL,
+                "action_executed": TicketStatus.RESOLVED,
             }.get(result.outcome, TicketStatus.ESCALATED)
+            if ticket.status == TicketStatus.RESOLVED:
+                ticket.resolved_at = datetime.now(UTC)
             await session.commit()

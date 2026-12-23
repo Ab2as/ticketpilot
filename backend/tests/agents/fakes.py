@@ -125,7 +125,15 @@ class RefundTools(FakeTools):
         self._dry = dry_run or ToolResult(
             ok=True, data={"ok": True, "status": "proposed", "previously_refunded_paise": 0}
         )
-        self._exec = execute or ToolResult(ok=True, data={"ok": True, "status": "executed"})
+        self._exec = execute or ToolResult(
+            ok=True,
+            data={
+                "ok": True,
+                "status": "executed",
+                "amount_paise": 500,
+                "refundable_after_paise": 0,
+            },
+        )
         self._record = record
         self._down = down
 

@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.agents.events import RunEventBus
 from app.agents.graph import NEEDS_HUMAN_REPLY
 from app.agents.mcp_client import McpConfigError, ToolClient, ToolResult
+from app.agents.replies import refund_reply
 from app.models.support import AgentRun, Ticket
 from tests.agents.fakes import (
     FakeLLM,
@@ -238,19 +239,19 @@ async def test_agent_run_row_exists_before_any_write_action(
     api: Any, sessionmaker: async_sessionmaker[AsyncSession]
 ) -> None:
     payment_id = str(uuid.uuid4())
-    llm = FakeLLM(
-        [triage_step(), propose_refund_step(payment_id, 500), reply_step("A teammate will check.")]
-    )
+    llm = FakeLLM([triage_step(), propose_refund_step(payment_id, 500)])
     tools = _RunRowCheckingTools(sessionmaker)
     client = api(make_runner(sessionmaker, llm, tools_factory=fake_tools_factory(tools)))
 
     response = await client.post("/tickets", json=NEW_TICKET)
 
-    _, run = await _load(sessionmaker, response.json()["ticket_id"])
+    ticket, run = await _load(sessionmaker, response.json()["ticket_id"])
     assert tools.run_row_existed == [True, True]
     issue_calls = [args for name, args in tools.calls if name == "issue_refund"]
     assert {c["run_id"] for c in issue_calls} == {str(run.id)}
-    assert run.graph_state["outcome"] == "replied"
+    assert run.graph_state["outcome"] == "action_executed"
+    assert run.graph_state["draft_reply"] == refund_reply(500, fully_refunded=True)
+    assert ticket.status == "resolved" and ticket.resolved_at is not None
 
 
 async def test_refund_needing_approval_sets_ticket_awaiting_approval(
@@ -263,7 +264,7 @@ async def test_refund_needing_approval_sets_ticket_awaiting_approval(
     response = await client.post("/tickets", json=NEW_TICKET)
 
     ticket, run = await _load(sessionmaker, response.json()["ticket_id"])
-    assert ticket.status == "awaiting_approval"
+    assert ticket.status == "awaiting_approval" and ticket.resolved_at is None
     assert run.graph_state["outcome"] == "awaiting_approval"
     assert run.graph_state["reason"] == "risk_needs_approval"
     assert [a["dry_run"] for n, a in tools.calls if n == "issue_refund"] == [True]
