@@ -43,6 +43,8 @@ class ShipmentStatus(StrEnum):
     DELIVERED = "delivered"
     LOST = "lost"
     RETURNED = "returned"
+    # A reshipment that was undone before it left.
+    CANCELLED = "cancelled"
 
 
 class TicketStatus(StrEnum):

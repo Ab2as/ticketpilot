@@ -111,6 +111,27 @@ def test_a_refund_above_the_cap_needs_approval() -> None:
     assert ev.other_check(_case(proposal=_proposal()), auto_cap_paise=499) == "approval"
 
 
+@pytest.mark.parametrize(
+    ("status", "amount", "expected"),
+    [
+        ("lost", 500, None),
+        ("lost", 501, "approval"),
+        ("delayed", 500, "approval"),
+        ("in_transit", 500, "dry run"),
+    ],
+)
+def test_other_check_of_a_reship(status: str, amount: int, expected: str | None) -> None:
+    proposal = {"action": "reship_order", "order_id": OTHER, "reason": "r"}
+    case = _case(proposal=proposal)
+    order = {"id": OTHER, "status": "shipped", "amount_paise": amount}
+    results = [
+        {"tool": "get_orders", "data": {"orders": [order]}},
+        {"tool": "get_shipment", "data": {"order_id": OTHER, "status": status}},
+    ]
+
+    assert ev.other_check(case.model_copy(update={"tool_results": results}), 500) == expected
+
+
 def test_a_case_needs_exactly_one_answer() -> None:
     with pytest.raises(ValueError, match="exactly one"):
         _case()

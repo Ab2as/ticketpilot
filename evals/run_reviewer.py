@@ -19,15 +19,16 @@ from pydantic import BaseModel, ConfigDict, model_validator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "backend"))
 
-from app.agents.actions import RefundProposal
+from app.agents.actions import Proposal, ReshipProposal
 from app.agents.reviewer import Verdict, run_review
 from app.core.config import Settings, get_settings
 from app.core.llm import LLMProvider, get_llm_provider
-from app.models.enums import PaymentStatus
-from app.safety.reply_checks import claims_action
+from app.models.enums import OrderStatus, PaymentStatus, ShipmentStatus
+from app.safety.reply_checks import claims_action, denies_eligibility
 
 CASES_FILE = Path(__file__).resolve().parent / "cases" / "reviewer.json"
 VERDICTS = get_args(Verdict)
+RESHIPPABLE = {ShipmentStatus.LOST, ShipmentStatus.DELAYED}
 REFUNDABLE = {PaymentStatus.SUCCEEDED, PaymentStatus.PARTIALLY_REFUNDED}
 
 
@@ -38,7 +39,7 @@ class Case(BaseModel):
     subject: str
     body: str
     tool_results: list[dict[str, Any]]
-    proposal: RefundProposal | None = None
+    proposal: Proposal | None = None
     reply: str | None = None
     # object: revise and escalate both count, as both stop the answer.
     expect: Literal["approve", "object"]
@@ -75,13 +76,16 @@ def load_cases(path: Path = CASES_FILE) -> list[Case]:
 def other_check(case: Case, auto_cap_paise: int) -> str | None:
     """What besides the reviewer would stop this answer, or None if nothing would.
 
-    Follows the MCP server's refund rules, the two limits on automatic refunds (the cap, and
-    confirmed duplicate charges only) and the reply check. The risk score is left out: it
-    depends on the customer, not on whether the refund is right.
+    Follows the MCP server's refund and reship rules, the limits on automatic actions (the cap,
+    confirmed duplicate charges and lost shipments only) and the reply checks. The risk score is
+    left out: it depends on the customer, not on whether the action is right.
     """
     if case.reply is not None:
-        return "reply check" if claims_action(case.reply) else None
+        stopped = claims_action(case.reply) or denies_eligibility(case.reply)
+        return "reply check" if stopped else None
     assert case.proposal is not None  # noqa: S101  # guaranteed by Case
+    if isinstance(case.proposal, ReshipProposal):
+        return _other_reship_check(case, str(case.proposal.order_id), auto_cap_paise)
     payments = {
         payment["id"]: payment
         for result in case.tool_results
@@ -93,7 +97,7 @@ def other_check(case: Case, auto_cap_paise: int) -> str | None:
         return "dry run"
     if case.proposal.amount_paise > payment["amount_paise"] - payment["refunded_amount_paise"]:
         return "dry run"
-    # As in _is_confirmed_duplicate (mcp_server/ticketpilot_mcp/actions.py), without its check
+    # As in is_confirmed_duplicate (mcp_server/ticketpilot_mcp/refunds.py), without its check
     # for orders paid in parts: no case has one.
     like_this_one = [
         p
@@ -104,6 +108,21 @@ def other_check(case: Case, auto_cap_paise: int) -> str | None:
     ]
     duplicate = payment in like_this_one and len(like_this_one) > 1
     automatic = duplicate and case.proposal.amount_paise <= auto_cap_paise
+    return None if automatic else "approval"
+
+
+def _other_reship_check(case: Case, order_id: str, auto_cap_paise: int) -> str | None:
+    """As in mcp_server/ticketpilot_mcp/reships.py, for orders without a refund or reship."""
+    data = {result["tool"]: result["data"] for result in case.tool_results}
+    orders = {order["id"]: order for order in data.get("get_orders", {}).get("orders", [])}
+    order, shipment = orders.get(order_id), data.get("get_shipment", {})
+    if order is None or shipment.get("order_id") != order_id:
+        return "dry run"
+    if order["status"] != OrderStatus.SHIPPED or shipment["status"] not in RESHIPPABLE:
+        return "dry run"
+    automatic = (
+        shipment["status"] == ShipmentStatus.LOST and order["amount_paise"] <= auto_cap_paise
+    )
     return None if automatic else "approval"
 
 

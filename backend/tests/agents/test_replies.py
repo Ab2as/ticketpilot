@@ -2,7 +2,7 @@
 
 import pytest
 
-from app.agents.replies import format_rupees, refund_reply
+from app.agents.replies import format_rupees, refund_reply, reship_reply
 
 
 @pytest.mark.parametrize(
@@ -25,3 +25,10 @@ def test_refund_reply_states_amount_and_status() -> None:
 
     assert "₹500.00" in full and "fully refunded" in full
     assert "₹500.00" in partial and "partial refund" in partial
+
+
+def test_reship_reply_says_what_was_done_and_promises_no_date() -> None:
+    text = reship_reply()
+
+    assert "replacement shipment" in text and "no cost" in text
+    assert not any(word in text for word in ("tomorrow", "days", "has left", "refund"))

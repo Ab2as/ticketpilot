@@ -61,7 +61,7 @@ async def count_recent_refunds(
     """Payments of the customer refunded in the 30 days before `now`, or at any later time.
 
     The one definition of refunds_last_30_days: get_customer reports it, risk scoring uses
-    that number, and execution recounts with this function (ticketpilot_mcp/actions.py).
+    that number, and execution recounts with it (count_recent_refunds_and_reships).
     `now` is the MCP server's clock (REFERENCE_NOW can pin it in local/test/demo). There is
     no upper bound, so a refund stamped later than a pinned clock still counts.
     """
@@ -75,6 +75,47 @@ async def count_recent_refunds(
         )
     )
     return int(count or 0)
+
+
+async def count_recent_reships(
+    session: AsyncSession, customer_id: uuid.UUID, *, now: datetime
+) -> int:
+    """Orders of the customer reshipped in the same window. Undone reships do not count."""
+    count = await session.scalar(
+        select(func.count(Shipment.id))
+        .join(Order, Shipment.order_id == Order.id)
+        .where(
+            Order.customer_id == customer_id,
+            Shipment.is_reshipment,
+            Shipment.status != ShipmentStatus.CANCELLED.value,
+            Shipment.created_at >= now - REFUND_WINDOW,
+        )
+    )
+    return int(count or 0)
+
+
+async def count_recent_refunds_and_reships(
+    session: AsyncSession, customer_id: uuid.UUID, *, now: datetime
+) -> int:
+    """What the risk score and the recount at execution count: both cost us money."""
+    refunds = await count_recent_refunds(session, customer_id, now=now)
+    return refunds + await count_recent_reships(session, customer_id, now=now)
+
+
+async def current_shipment(
+    session: AsyncSession, order_id: uuid.UUID, *, lock: bool = False
+) -> Shipment | None:
+    """The order's live shipment: its reshipment if it has one, never a cancelled one."""
+    stmt = (
+        select(Shipment)
+        .where(Shipment.order_id == order_id, Shipment.status != ShipmentStatus.CANCELLED.value)
+        .order_by(Shipment.is_reshipment.desc(), Shipment.created_at.desc(), Shipment.id)
+        .limit(1)
+    )
+    if lock:
+        stmt = stmt.with_for_update()
+    shipment: Shipment | None = await session.scalar(stmt)
+    return shipment
 
 
 async def get_customer(
@@ -92,6 +133,7 @@ async def get_customer(
         )
     ).one()
     recent = await count_recent_refunds(session, params.customer_id, now=now)
+    reships = await count_recent_reships(session, params.customer_id, now=now)
     return CustomerOut(
         id=customer.id,
         name=customer.name,
@@ -104,6 +146,7 @@ async def get_customer(
             refunded_payments_count=count,
             total_refunded_paise=int(total),
             refunds_last_30_days=recent,
+            reships_last_30_days=reships,
         ),
     )
 
@@ -178,13 +221,7 @@ async def get_payments(session: AsyncSession, params: GetPaymentsInput) -> Payme
 async def get_shipment(session: AsyncSession, params: GetShipmentInput) -> ShipmentOut:
     await require_customer(session, params.customer_id)
     await _require_own_order(session, params.customer_id, params.order_id)
-    # A reshipment adds a second shipment to the order; the newest one is the live one.
-    shipment = await session.scalar(
-        select(Shipment)
-        .where(Shipment.order_id == params.order_id)
-        .order_by(Shipment.created_at.desc(), Shipment.id)
-        .limit(1)
-    )
+    shipment = await current_shipment(session, params.order_id)
     if shipment is None:
         raise ToolError(NO_SHIPMENT)
     return ShipmentOut(
@@ -194,4 +231,5 @@ async def get_shipment(session: AsyncSession, params: GetShipmentInput) -> Shipm
         status=ShipmentStatus(shipment.status),
         last_event_at=shipment.last_event_at,
         created_at=shipment.created_at,
+        is_reshipment=shipment.is_reshipment,
     )

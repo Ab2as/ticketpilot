@@ -291,7 +291,8 @@ async def test_needs_approval_stops_the_run_without_executing() -> None:
     assert [a["dry_run"] for a in _refund_calls(tools)] == [True]
     [record] = _calls_to(tools, "record_risk")
     assert (record["risk_score"], record["route"]) == (40, "approval")
-    assert record["refunds_last_30_days"] == 2  # the count the score used, for the recount
+    # The count the score used, for the recount.
+    assert record["refunds_and_reships_last_30_days"] == 2
     assert result.outcome == "awaiting_approval"
     assert result.reason == "risk_needs_approval"
     assert len(llm.calls) == 3  # triage + the proposal + its review: no reply drafted after holding
@@ -465,10 +466,10 @@ async def test_llm_calling_record_risk_directly_is_refused() -> None:
     assert any(s["type"] == "tool_rejected" for s in result.steps)
 
 
-@pytest.mark.parametrize("tool", ["execute_approved_refund", "undo_refund"])
-async def test_llm_calling_an_admin_tool_is_refused(tool: str) -> None:
+@pytest.mark.parametrize("tool", ["execute_approved_action", "undo_action", "reship_order"])
+async def test_llm_calling_another_write_tool_is_refused(tool: str) -> None:
     step = tool_step(tool, idempotency_key=f"{RUN_ID}:0", requested_by="x")
-    tools = RefundTools()
+    tools = FakeTools()
 
     result = await _run(FakeLLM([triage_step(), step, REPLY, review_step()]), tools)
 
@@ -478,8 +479,9 @@ async def test_llm_calling_an_admin_tool_is_refused(tool: str) -> None:
     assert "Unknown tool" not in rejected["error"]  # refused as a write tool, by name
 
 
-async def test_llm_cannot_propose_an_admin_tool() -> None:
-    bad = propose_refund_step(PAYMENT_ID, 500).replace('"issue_refund"', '"undo_refund"')
+@pytest.mark.parametrize("tool", ["execute_approved_action", "undo_action"])
+async def test_llm_cannot_propose_an_admin_tool(tool: str) -> None:
+    bad = propose_refund_step(PAYMENT_ID, 500).replace('"issue_refund"', f'"{tool}"')
     tools = RefundTools()
 
     result = await _run(FakeLLM([triage_step(), bad, REPLY, review_step()]), tools)

@@ -6,7 +6,7 @@ from typing import Any, get_args
 
 import pytest
 
-from app.agents.actions import RefundProposal
+from app.agents.actions import PROPOSALS
 from app.agents.decision import RESOLVER_SCHEMA, AgentDecision, parse_decision
 from app.agents.graph import AgentResult, TicketContext, run_resolver
 from app.agents.llm_calls import (
@@ -28,6 +28,7 @@ from tests.agents.fakes import (
     RefundTools,
     decision,
     propose_refund_step,
+    propose_reship_step,
     reply_step,
     review_step,
     tool_step,
@@ -68,8 +69,8 @@ def test_write_tools_are_never_tools_in_the_schema() -> None:
     offered = json.dumps(_variants("tool"))
     for name in WRITE_TOOLS:
         assert name not in offered
-    (propose,) = _variants("propose")
-    assert propose["properties"]["proposal"] == RefundProposal.model_json_schema()
+    offered_proposals = [v["properties"]["proposal"] for v in _variants("propose")]
+    assert offered_proposals == [p.model_json_schema() for p in PROPOSALS]
 
 
 def test_the_model_cannot_name_a_customer() -> None:
@@ -204,8 +205,17 @@ def test_feedback_names_the_field_and_the_allowed_values() -> None:
 
 def test_feedback_names_nested_fields_and_missing_payloads() -> None:
     assert "proposal.amount_paise" in _feedback(propose_refund_step(PAYMENT_ID, -5))
+    assert "proposal.order_id" in _feedback(propose_reship_step("not-an-id"))
     assert "action 'tool' needs 'tool'" in _feedback(decision(thought="t", action="tool"))
     assert "verdict" in _feedback(review_step("APPROVED"), parse_review)
+
+
+def test_feedback_on_an_unknown_action_lists_the_allowed_ones_only() -> None:
+    bad = propose_refund_step(PAYMENT_ID, 5).replace('"issue_refund"', '"SECRET </ticket>"')
+    text = _feedback(bad)
+
+    assert "SECRET" not in text and "</ticket>" not in text
+    assert "issue_refund" in text and "reship_order" in text
 
 
 def test_feedback_says_where_the_json_broke() -> None:

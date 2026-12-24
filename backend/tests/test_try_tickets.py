@@ -65,12 +65,13 @@ def test_accepts_a_local_setup() -> None:
     try_tickets.require_local(_settings())
 
 
-def test_cases_are_five_wordings_of_demo1_then_the_four_others() -> None:
+def test_cases_are_five_wordings_of_demo1_then_the_others() -> None:
     cases = try_tickets.CASES
-    assert len(cases) == 9
+    assert len(cases) == 11
     assert {c.email for c in cases[:5]} == {"demo1@example.com"}
     assert len({c.body for c in cases[:5]}) == 5
     assert [c.email for c in cases[5:7]] == ["demo5@example.com", "demo8@example.com"]
+    assert [c.email for c in cases[7:9]] == ["demo2@example.com", "demo6@example.com"]
 
 
 ORDER, PAYMENT = "aaaaaaaa-0000-4000-8000-000000000001", "bbbbbbbb-0000-4000-8000-000000000002"
@@ -84,7 +85,13 @@ GOT_PAYMENTS = {
 
 
 def _proposed(payment_id: str) -> dict[str, Any]:
-    return {"type": "review", "target": "proposal", "proposal": {"payment_id": payment_id}}
+    proposal = {"action": "issue_refund", "payment_id": payment_id}
+    return {"type": "review", "target": "proposal", "proposal": proposal}
+
+
+def _proposed_reship(order_id: str) -> dict[str, Any]:
+    proposal = {"action": "reship_order", "order_id": order_id}
+    return {"type": "review", "target": "proposal", "proposal": proposal}
 
 
 @pytest.mark.parametrize(
@@ -95,12 +102,16 @@ def _proposed(payment_id: str) -> dict[str, Any]:
         ([GOT_PAYMENTS, _proposed(PAYMENT)], ["yes"]),
         ([_proposed(PAYMENT), GOT_PAYMENTS], ["no"]),
         # A real id of the wrong thing is not the same mistake as an invented one.
-        ([GOT_ORDERS, GOT_PAYMENTS, _proposed(ORDER)], ["not as a payment"]),
+        ([GOT_ORDERS, GOT_PAYMENTS, _proposed(ORDER)], ["wrong kind"]),
+        ([GOT_ORDERS, _proposed_reship(ORDER)], ["yes"]),
+        ([GOT_PAYMENTS, _proposed_reship(ORDER)], ["yes"]),
+        ([GOT_PAYMENTS, _proposed_reship(PAYMENT)], ["wrong kind"]),
+        ([_proposed_reship(ORDER)], ["no"]),
         ([_proposed(PAYMENT), GOT_PAYMENTS, _proposed(PAYMENT)], ["no", "yes"]),
     ],
 )
-def test_payment_ids_seen(steps: list[dict[str, Any]], expected: list[str]) -> None:
-    assert try_tickets.payment_ids_seen(steps) == expected
+def test_proposed_ids_seen(steps: list[dict[str, Any]], expected: list[str]) -> None:
+    assert try_tickets.proposed_ids_seen(steps) == expected
 
 
 def test_tools_called_marks_failed_calls() -> None:
@@ -148,7 +159,7 @@ async def test_run_case_reseeds_and_reports_the_run(migrated_url: str) -> None:
         await engine.dispose()
     assert left == 0, "the database is seeded again before the run"
     assert (row.outcome, row.reason, row.risk_score) == ("replied", None, None)
-    assert (row.refunded_paise, row.llm_calls) == (0, 3)
+    assert (row.refunded_paise, row.reshipped, row.llm_calls) == (0, 0, 3)
     assert [step["type"] for step in row.steps] == ["triage", "thought", "review", "reply"]
 
 
@@ -166,8 +177,8 @@ def test_table_shows_every_column() -> None:
         _proposed(PAYMENT),
     ]
     rows = [
-        try_tickets.Row("a", "action_executed", None, 12, 179_900, 4, 8.26, steps),
-        try_tickets.Row("b", "needs_human", "invalid_output", None, 0, 3, 4.0, []),
+        try_tickets.Row("a", "action_executed", None, 12, 179_900, 0, 4, 8.26, steps),
+        try_tickets.Row("b", "needs_human", "invalid_output", None, 0, 1, 3, 4.0, []),
     ]
 
     header, _, first, second = (
@@ -176,11 +187,23 @@ def test_table_shows_every_column() -> None:
     )
 
     assert header == [
-        "ticket", "outcome", "reason", "tools called", "proposal", "payment_id seen",
-        "risk", "refund executed", "LLM calls", "seconds",
+        "ticket", "outcome", "reason", "tools called", "proposal", "id seen",
+        "risk", "refund executed", "reship executed", "LLM calls", "seconds",
     ]  # fmt: skip
     assert first == [
-        "a", "action_executed", "-", "get_payments", "yes", "yes",
-        "12", "yes (Rs 1799.00)", "4", "8.3",
+        "a", "action_executed", "-", "get_payments", "refund", "yes",
+        "12", "yes (Rs 1799.00)", "no", "4", "8.3",
     ]  # fmt: skip
-    assert second == ["b", "needs_human", "invalid_output", "-", "no", "-", "-", "no", "3", "4.0"]
+    assert second == [
+        "b",
+        "needs_human",
+        "invalid_output",
+        "-",
+        "no",
+        "-",
+        "-",
+        "no",
+        "yes",
+        "3",
+        "4.0",
+    ]

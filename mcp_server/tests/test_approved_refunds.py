@@ -1,4 +1,4 @@
-"""execute_approved_refund and undo_refund, against a real database as the writer role."""
+"""execute_approved_action and undo_action, against a real database as the writer role."""
 
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
@@ -33,9 +33,10 @@ from app.models.enums import ActionStatus, ApprovalDecision, PaymentStatus
 from app.models.support import Action, Approval
 from seed.data import ANCHOR
 from tests.db import migrate, seed, temporary_database
-from ticketpilot_mcp import actions
-from ticketpilot_mcp.actions import RefundResultOut, UndoRefundInput, UndoResultOut
+from ticketpilot_mcp import actions, refunds
+from ticketpilot_mcp.actions import UndoInput, UndoResultOut
 from ticketpilot_mcp.db import create_write_engine
+from ticketpilot_mcp.refunds import RefundResultOut
 
 pytestmark = [pytest.mark.anyio, pytest.mark.usefixtures("duplicate_rule_off")]
 
@@ -112,15 +113,17 @@ async def _decide(
 
 async def _execute(writer: Sessions, case: PaymentCase) -> RefundResultOut:
     async with writer() as session:
-        return await actions.execute_approved_refund(
+        result = await actions.execute_approved_action(
             session, _key(case), now=ANCHOR, auto_cap_paise=200_000
         )
+    assert isinstance(result, RefundResultOut)
+    return result
 
 
 async def _undo(writer: Sessions, case: PaymentCase, by: str = "asha") -> UndoResultOut:
-    params = UndoRefundInput(idempotency_key=_key(case), requested_by=by)
+    params = UndoInput(idempotency_key=_key(case), requested_by=by)
     async with writer() as session:
-        return await actions.undo_refund(session, params, now=ANCHOR)
+        return await actions.undo_action(session, params, now=ANCHOR)
 
 
 async def _action(owner: Sessions, case: PaymentCase) -> Action:
@@ -149,7 +152,7 @@ async def _make_risky(owner: Sessions, case: PaymentCase) -> None:
         await session.commit()
 
 
-# --- execute_approved_refund -----------------------------------------------------------------
+# --- execute_approved_action -----------------------------------------------------------------
 
 
 async def test_approved_refund_executes_with_the_stored_amount(
@@ -258,7 +261,7 @@ async def test_higher_refund_count_alone_does_not_refuse_an_approved_refund(
     after = (await _action(owner, held)).risk_breakdown
     assert result.ok
     assert before is not None and after is not None
-    key = "scored_refunds_last_30_days"
+    key = "scored_refunds_and_reships_last_30_days"
     assert after[key] == before[key] + 1
 
 
@@ -275,7 +278,7 @@ async def test_payment_changed_after_approval_is_not_refunded(
 
     result = await _execute(writer, case)
 
-    assert not result.ok and result.error == actions.EXCEEDS_REFUNDABLE
+    assert not result.ok and result.error == refunds.EXCEEDS_REFUNDABLE
     assert (await _action(owner, case)).status == ActionStatus.FAILED
     assert (await _payment(owner, case.payment_id)).refunded_amount_paise == 1
     assert not (await _execute(writer, case)).ok
@@ -314,11 +317,11 @@ async def test_rejected_decision_is_not_executed(
 async def test_unknown_key_is_refused(writer: Sessions) -> None:
     async with writer() as session:
         with pytest.raises(ToolError):
-            await actions.execute_approved_refund(session, "nope", now=ANCHOR, auto_cap_paise=1)
+            await actions.execute_approved_action(session, "nope", now=ANCHOR, auto_cap_paise=1)
     async with writer() as session:
         with pytest.raises(ToolError):
-            await actions.undo_refund(
-                session, UndoRefundInput(idempotency_key="nope", requested_by="x"), now=ANCHOR
+            await actions.undo_action(
+                session, UndoInput(idempotency_key="nope", requested_by="x"), now=ANCHOR
             )
 
 
@@ -332,7 +335,7 @@ async def test_automatic_and_approved_refunds_race_for_one_customer(
     await _cleared(writer, _params(auto))
     scored = (await _action(owner, auto)).risk_breakdown
     assert scored is not None
-    count = scored["scored_refunds_last_30_days"]
+    count = scored["scored_refunds_and_reships_last_30_days"]
 
     approved, automatic = await asyncio.wait_for(
         asyncio.gather(_execute(writer, held), _refund(writer, _params(auto, dry_run=False))),
@@ -344,11 +347,11 @@ async def test_automatic_and_approved_refunds_race_for_one_customer(
     breakdown = (await _action(owner, held)).risk_breakdown
     assert breakdown is not None
     if automatic.ok:
-        assert breakdown["scored_refunds_last_30_days"] == count + 1
+        assert breakdown["scored_refunds_and_reships_last_30_days"] == count + 1
         assert (await _payment(owner, auto.payment_id)).refunded_amount_paise == 500
     else:
         assert automatic.error == actions.REFUND_COUNT_CHANGED
-        assert breakdown["scored_refunds_last_30_days"] == count
+        assert breakdown["scored_refunds_and_reships_last_30_days"] == count
         assert (await _payment(owner, auto.payment_id)).refunded_amount_paise == 0
 
 
@@ -374,7 +377,7 @@ async def test_customer_is_locked_before_the_action(
     assert (await asyncio.wait_for(waiting, timeout=10)).ok
 
 
-# --- undo_refund -----------------------------------------------------------------------------
+# --- undo_action -----------------------------------------------------------------------------
 
 
 async def _executed(owner: Sessions, writer: Sessions, case: PaymentCase) -> None:
@@ -467,7 +470,7 @@ async def test_undo_is_refused_when_the_payment_changed(
     result = await _undo(writer, case)
 
     action = await _action(owner, case)
-    assert not result.ok and result.error == actions.PAYMENT_CHANGED
+    assert not result.ok and result.error == refunds.PAYMENT_CHANGED
     assert _refund_columns(await _payment(owner, case.payment_id)) == before
     assert action.status == ActionStatus.EXECUTED and action.undone_at is None
     assert await _actions_for(owner, f"undo:{action.id}") == []

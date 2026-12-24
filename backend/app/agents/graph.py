@@ -4,7 +4,7 @@ r"""The agent graph: triage -> read ticket -> read-only tools -> review -> optio
        \-> END (needs human) when triage failed and fell back
     agent -> review (every proposal and every draft reply)
                |-> act (dry run, risk score, then execute) -> END
-               |     \-> agent (the dry run was refused)
+               |     \-> agent (dry run refused) or END (refund/reship conflict: needs human)
                |-> END (the approved draft reply)
                |-> agent (revise, at most MAX_REVISIONS times per run)
                \-> END (needs human: escalated, failed, too large or too many revisions)
@@ -21,8 +21,9 @@ Safety in code, not only in the prompt:
   graph fetched itself, never triage or LLM claims) and records the score. Only route "auto"
   executes; "approval" ends the run awaiting approval; "blocked" hands over. The idempotency
   key comes from run_id and the action index, never from the LLM. At most
-  MAX_ACTIONS_PER_RUN actions per run; refunds above agent_auto_refund_cap_paise, and refunds
-  that the MCP server does not confirm as a duplicate charge, never run automatically;
+  MAX_ACTIONS_PER_RUN actions per run; anything above agent_auto_refund_cap_paise, a refund
+  that the MCP server does not confirm as a duplicate charge and a reship whose shipment it does
+  not confirm as lost never run automatically;
 - customer_id comes from the ticket record and is injected into every tool call;
 - a step limit, per-call timeouts and retries with backoff; any failure ends the run
   with a safe "needs human" result instead of a guess;
@@ -38,34 +39,36 @@ from typing import Any, Literal, TypedDict
 
 from langgraph.errors import GraphRecursionError
 from langgraph.graph import END, StateGraph
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
 from app.agents.actions import (
     MAX_ACTIONS_PER_RUN,
-    ExecutedRefund,
-    RefundProposal,
+    Proposal,
+    executed_reply,
+    handover_reason,
     record_risk_args,
-    refund_args,
     risk_input,
+    write_args,
 )
 from app.agents.decision import RESOLVER_SCHEMA, parse_decision
 from app.agents.llm_calls import clean_name, complete_with_retries, invalid_answer_feedback
 from app.agents.mcp_client import ToolClient, ToolResult, ToolUnavailableError
 from app.agents.prompts.resolver import (
     ACTION_CLAIM_FEEDBACK,
+    ELIGIBILITY_FEEDBACK,
     INVALID_OUTPUT_FEEDBACK,
     SYSTEM_PROMPT,
     ticket_message,
     tool_result_message,
 )
 from app.agents.prompts.reviewer import revise_message
-from app.agents.replies import AWAITING_APPROVAL_REPLY, NEEDS_HUMAN_REPLY, refund_reply
+from app.agents.replies import AWAITING_APPROVAL_REPLY, NEEDS_HUMAN_REPLY
 from app.agents.reviewer import run_review
 from app.agents.tools import ToolArgsError, build_tool_args, require_seen_ids
 from app.agents.triage import TriageResult, run_triage
 from app.core.config import Settings
 from app.core.llm import ChatMessage, LLMProvider
-from app.safety.reply_checks import claims_action
+from app.safety.reply_checks import claims_action, denies_eligibility
 from app.safety.risk import RiskAssessment, assess
 
 # Format or policy corrections the model gets per run before the run is handed to a human.
@@ -113,7 +116,7 @@ class _State(TypedDict):
     pending: dict[str, Any] | None
     # What the review node checks next: exactly one of these is set when it runs. An approved
     # proposal stays set for the act node.
-    proposal: RefundProposal | None
+    proposal: Proposal | None
     reply: str | None
     revisions: int
     review_llm_calls: int
@@ -273,6 +276,14 @@ def _build_graph(
                 return await correct(
                     state, update, "reply_rejected", ACTION_CLAIM_FEEDBACK, "reply_claims_action"
                 )
+            if denies_eligibility(reply):
+                return await correct(
+                    state,
+                    update,
+                    "reply_rejected",
+                    ELIGIBILITY_FEEDBACK,
+                    "reply_denies_eligibility",
+                )
             return {**update, "proposal": None, "reply": reply, "next": "review"}
 
         async def reject(event: dict[str, Any], feedback: str) -> dict[str, Any]:
@@ -390,7 +401,7 @@ def _build_graph(
 
         async def attempt(state: _State, dry_run: bool) -> tuple[_State, ToolResult | None]:
             """One call of the write tool, recorded as a step. None: tool unreachable."""
-            args = refund_args(
+            args = write_args(
                 proposal,
                 customer_id=ticket.customer_id,
                 run_id=run_id,
@@ -443,6 +454,8 @@ def _build_graph(
         if dry is None:
             return {**update, **(await needs_human(state, "tool_unavailable"))}
         if not _succeeded(dry):
+            if (conflict := handover_reason(dry.data)) is not None:
+                return {**update, **(await needs_human(state, conflict))}
             # The rules said no: tell the model, which can explain or hand over.
             return {
                 **update,
@@ -463,13 +476,13 @@ def _build_graph(
             return {**update, **(await needs_human(state, "tool_unavailable"))}
         if not _succeeded(executed):
             # The dry run passed but execution did not: something changed; a human looks.
-            return {**update, **(await needs_human(state, "action_failed"))}
+            reason = handover_reason(executed.data) or "action_failed"
+            return {**update, **(await needs_human(state, reason))}
         try:
-            facts = ExecutedRefund.model_validate(executed.data)
-        except ValidationError:
-            # The refund was made, but we cannot say what it was; a human replies.
+            reply = executed_reply(proposal, executed.data)
+        except ValueError:
+            # The action was done, but we cannot say what it was; a human replies.
             return {**update, **(await needs_human(state, "action_result_invalid"))}
-        reply = refund_reply(facts.amount_paise, facts.refundable_after_paise == 0)
         return {
             **update,
             "steps": await record(state, {"type": "reply", "text": reply}),

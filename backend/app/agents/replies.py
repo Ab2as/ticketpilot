@@ -33,3 +33,12 @@ def refund_reply(amount_paise: int, fully_refunded: bool) -> str:
         f"payment. {status} If anything looks wrong, reply to this message and a member of "
         "our support team will help."
     )
+
+
+def reship_reply() -> str:
+    """No delivery date and no carrier status: the parcel has not left yet."""
+    return (
+        "Thanks for reaching out. We are sorry your order did not reach you. We have set up a "
+        "replacement shipment with the same items, at no cost to you. If anything looks wrong, "
+        "reply to this message and a member of our support team will help."
+    )

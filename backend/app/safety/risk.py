@@ -13,20 +13,23 @@ from app.models.enums import CustomerPlan
 from app.safety import risk_config as cfg
 
 Route = Literal["auto", "approval", "blocked"]
+RiskAction = Literal["issue_refund", "reship_order"]
 
 
 class RiskInput(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    action: Literal["issue_refund"]
+    action: RiskAction
+    # The refund, or the value of the order that is sent again.
     amount_paise: int = Field(gt=0)
-    refunds_last_30_days: int = Field(ge=0)
+    # Reships count too: both cost us money.
+    refunds_and_reships_last_30_days: int = Field(ge=0)
     plan: CustomerPlan
     lifetime_value_paise: int = Field(ge=0)
     previously_refunded_paise: int = Field(ge=0)
-    # The whole charge is refunded and the order has another one like it that still stands,
-    # checked by the MCP server on its own payment data. Decides the route, not the score.
-    confirmed_duplicate: StrictBool
+    # The MCP server's own data shows the action is owed: a duplicate charge that still stands,
+    # or a shipment the carrier lost. Decides the route, not the score.
+    auto_rule_met: StrictBool
 
 
 class RiskFactor(BaseModel):
@@ -61,12 +64,12 @@ def score_action(risk: RiskInput) -> tuple[int, list[RiskFactor]]:
             detail=f"{risk.amount_paise} paise",
         ),
         RiskFactor(
-            factor="refunds_last_30_days",
+            factor="refunds_and_reships_last_30_days",
             points=min(
-                risk.refunds_last_30_days * cfg.POINTS_PER_RECENT_REFUND,
+                risk.refunds_and_reships_last_30_days * cfg.POINTS_PER_RECENT_REFUND,
                 cfg.RECENT_REFUNDS_MAX_POINTS,
             ),
-            detail=str(risk.refunds_last_30_days),
+            detail=str(risk.refunds_and_reships_last_30_days),
         ),
         RiskFactor(factor="plan", points=cfg.PLAN_POINTS[risk.plan], detail=risk.plan.value),
         RiskFactor(
@@ -85,10 +88,10 @@ def score_action(risk: RiskInput) -> tuple[int, list[RiskFactor]]:
 
 
 def route_action(
-    score: int, amount_paise: int, auto_cap_paise: int, *, confirmed_duplicate: bool
+    action: RiskAction, score: int, amount_paise: int, auto_cap_paise: int, *, auto_rule_met: bool
 ) -> tuple[Route, list[str]]:
-    """Blocked above BLOCK_ABOVE; approval from AUTO_BELOW, above the cap or when the refund is
-    not a confirmed duplicate charge; else auto."""
+    """Blocked above BLOCK_ABOVE; approval from AUTO_BELOW, above the cap or when our data does
+    not show that the action is owed; else auto."""
     if score > cfg.BLOCK_ABOVE:
         return "blocked", ["score_above_block_threshold"]
     reasons: list[str] = []
@@ -96,14 +99,14 @@ def route_action(
         reasons.append("score_needs_approval")
     if amount_paise > auto_cap_paise:
         reasons.append("above_auto_refund_cap")
-    if not confirmed_duplicate:
-        reasons.append("not_a_confirmed_duplicate")
+    if not auto_rule_met:
+        reasons.append(cfg.AUTO_RULE_NOT_MET[action])
     return ("approval", reasons) if reasons else ("auto", [])
 
 
 def assess(risk: RiskInput, *, auto_cap_paise: int) -> RiskAssessment:
     score, factors = score_action(risk)
     route, reasons = route_action(
-        score, risk.amount_paise, auto_cap_paise, confirmed_duplicate=risk.confirmed_duplicate
+        risk.action, score, risk.amount_paise, auto_cap_paise, auto_rule_met=risk.auto_rule_met
     )
     return RiskAssessment(score=score, factors=factors, route=route, route_reasons=reasons)

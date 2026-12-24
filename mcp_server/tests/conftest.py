@@ -15,7 +15,7 @@ from starlette.types import ASGIApp
 
 from seed.data import ANCHOR, DEMO_CUSTOMERS, DemoCustomer
 from tests.db import migrate, seed, temporary_database
-from ticketpilot_mcp import actions
+from ticketpilot_mcp import refunds
 from ticketpilot_mcp.db import create_read_only_engine, create_write_engine
 from ticketpilot_mcp.kb_search import FullTextKbSearcher
 from ticketpilot_mcp.server import build_app, build_server
@@ -38,7 +38,7 @@ def duplicate_rule_off(monkeypatch: pytest.MonkeyPatch) -> None:
     async def yes(*_: object) -> bool:
         return True
 
-    monkeypatch.setattr(actions, "_is_confirmed_duplicate", yes)
+    monkeypatch.setattr(refunds, "is_confirmed_duplicate", yes)
 
 
 @pytest.fixture(scope="session")

@@ -7,7 +7,13 @@ hard limit and lives in Settings (AGENT_AUTO_REFUND_CAP_PAISE).
 
 from app.models.enums import CustomerPlan
 
-ACTION_POINTS: dict[str, int] = {"issue_refund": 10}
+ACTION_POINTS: dict[str, int] = {"issue_refund": 10, "reship_order": 10}
+
+# Why an action whose automatic rule is not met needs a person, as shown to the reviewer.
+AUTO_RULE_NOT_MET: dict[str, str] = {
+    "issue_refund": "not_a_confirmed_duplicate",
+    "reship_order": "not_confirmed_lost",
+}
 
 # (upper bound in paise, points) in ascending order; above the last bound: AMOUNT_TOP_POINTS.
 AMOUNT_TIERS: tuple[tuple[int, int], ...] = (
@@ -18,6 +24,7 @@ AMOUNT_TIERS: tuple[tuple[int, int], ...] = (
 )
 AMOUNT_TOP_POINTS = 35
 
+# Per refund or reship in the last 30 days.
 POINTS_PER_RECENT_REFUND = 10
 RECENT_REFUNDS_MAX_POINTS = 50
 

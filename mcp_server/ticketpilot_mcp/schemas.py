@@ -57,6 +57,8 @@ class RefundHistory(BaseModel):
     total_refunded_paise: int
     # Refunds whose refunded_at is within the 30 days before the server's clock (inclusive).
     refunds_last_30_days: int
+    # Orders sent again in the same window, undone ones left out.
+    reships_last_30_days: int
 
 
 class CustomerOut(BaseModel):
@@ -115,6 +117,7 @@ class ShipmentOut(BaseModel):
     status: ShipmentStatus
     last_event_at: datetime | None
     created_at: datetime
+    is_reshipment: bool = Field(description="A replacement for an earlier shipment.")
 
 
 class KbResult(BaseModel):

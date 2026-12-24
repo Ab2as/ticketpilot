@@ -1,4 +1,4 @@
-"""End to end: the agent graph scores and routes a refund through the real MCP server.
+"""End to end: the agent graph scores and routes an action through the real MCP server.
 
 Seeded demo customers, the real issue_refund/record_risk tools and the server clock pinned to
 the seed anchor, so refunds_last_30_days counts exactly as in the demo. Own database: it writes.
@@ -10,18 +10,26 @@ from collections.abc import AsyncIterator, Iterator
 import httpx2
 import pytest
 from pydantic import SecretStr
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from starlette.types import ASGIApp
 
 from app.agents.graph import AgentResult, TicketContext, run_resolver
 from app.agents.mcp_client import McpToolClient
+from app.agents.replies import NEEDS_HUMAN_REPLY, reship_reply
 from app.core.config import Settings
-from app.models.business import Order, Payment
+from app.models.business import Order, Payment, Shipment
 from app.models.enums import ActionStatus, PaymentStatus
 from app.models.support import Action, AgentRun, Ticket
 from seed.data import ANCHOR, DEMO_CUSTOMERS
-from tests.agents.fakes import FakeLLM, propose_refund_step, review_step, tool_step, triage_step
+from tests.agents.fakes import (
+    FakeLLM,
+    propose_refund_step,
+    propose_reship_step,
+    review_step,
+    tool_step,
+    triage_step,
+)
 from tests.db import migrate, seed, temporary_database
 from ticketpilot_mcp.db import create_read_only_engine, create_write_engine
 from ticketpilot_mcp.kb_search import FullTextKbSearcher
@@ -175,3 +183,114 @@ async def test_a_small_low_risk_refund_without_a_duplicate_charge_waits_for_a_pe
     assert action.risk_breakdown is not None
     assert action.risk_breakdown["route_reasons"] == ["not_a_confirmed_duplicate"]
     assert payment.refunded_amount_paise == 0
+
+
+async def _run_reship(
+    app: ASGIApp, auth_token: str, owner: Sessions, key: str, order_id: uuid.UUID | None = None
+) -> tuple[AgentResult, Action, int]:
+    """The result, the audit row and how many reshipments the order has now."""
+    demo = next(d for d in DEMO_CUSTOMERS if d.key == key)
+    async with owner() as session:
+        order_id = order_id or await session.scalar(
+            select(Order.id).where(Order.customer_id == demo.id)
+        )
+    ticket, run_id = await _start_run(owner, demo.id)
+    llm = FakeLLM(
+        [
+            triage_step(needs_action=True),
+            tool_step("get_orders"),
+            tool_step("get_shipment", order_id=str(order_id)),
+            propose_reship_step(str(order_id)),
+            review_step(),
+        ]
+    )
+    settings = Settings(
+        database_url="postgresql+asyncpg://unused/unused", agent_retry_backoff_seconds=0
+    )
+    client = McpToolClient(
+        URL, SecretStr(auth_token), timeout_seconds=10, transport=httpx2.ASGITransport(app=app)
+    )
+    async with client as tools:
+        result = await run_resolver(ticket, llm=llm, tools=tools, settings=settings, run_id=run_id)
+    async with owner() as session:
+        action = await session.scalar(select(Action).where(Action.run_id == run_id))
+        reshipments = await session.scalar(
+            select(func.count(Shipment.id)).where(
+                Shipment.order_id == order_id, Shipment.is_reshipment
+            )
+        )
+    assert action is not None
+    return result, action, int(reshipments or 0)
+
+
+@pytest.mark.parametrize(
+    ("key", "score", "reasons"),
+    [
+        (
+            "delayed_shipment",  # demo2: free plan, Rs 6,196
+            35,
+            ["score_needs_approval", "above_auto_refund_cap", "not_confirmed_lost"],
+        ),
+        ("lost_package", 35, ["score_needs_approval", "above_auto_refund_cap"]),  # demo6
+    ],
+)
+async def test_demo_reships_wait_for_a_person(
+    app: ASGIApp, auth_token: str, owner: Sessions, key: str, score: int, reasons: list[str]
+) -> None:
+    result, action, reshipments = await _run_reship(app, auth_token, owner, key)
+
+    assert result.outcome == "awaiting_approval"
+    assert (action.status, action.risk_score) == (ActionStatus.PENDING_APPROVAL, score)
+    assert action.risk_breakdown is not None
+    assert action.risk_breakdown["route_reasons"] == reasons
+    assert reshipments == 0
+
+
+async def _small_lost_order(owner: Sessions, customer_id: uuid.UUID) -> uuid.UUID:
+    async with owner() as session:
+        order = Order(customer_id=customer_id, status="shipped", items=[], amount_paise=59_900)
+        session.add(order)
+        await session.flush()
+        session.add(Shipment(order_id=order.id, carrier="Ekart", status="lost", created_at=ANCHOR))
+        session.add(
+            Payment(
+                order_id=order.id,
+                amount_paise=59_900,
+                status="succeeded",
+                gateway_ref=uuid.uuid4().hex,
+            )
+        )
+        await session.commit()
+        return order.id
+
+
+async def test_a_small_lost_order_is_reshipped_without_a_person(
+    app: ASGIApp, auth_token: str, owner: Sessions
+) -> None:
+    demo = next(d for d in DEMO_CUSTOMERS if d.key == "pro_cancel")
+    order_id = await _small_lost_order(owner, demo.id)
+
+    result, action, reshipments = await _run_reship(app, auth_token, owner, demo.key, order_id)
+
+    assert (result.outcome, result.draft_reply) == ("action_executed", reship_reply())
+    assert (action.status, action.risk_score, reshipments) == (ActionStatus.EXECUTED, 10, 1)
+
+
+async def test_reshipping_a_refunded_order_hands_over_with_the_reason(
+    app: ASGIApp, auth_token: str, owner: Sessions
+) -> None:
+    demo = next(d for d in DEMO_CUSTOMERS if d.key == "locked_out")
+    order_id = await _small_lost_order(owner, demo.id)
+    async with owner() as session:
+        await session.execute(
+            update(Payment)
+            .where(Payment.order_id == order_id)
+            .values(refunded_amount_paise=100, refunded_at=ANCHOR, status="partially_refunded")
+        )
+        await session.commit()
+
+    result, action, reshipments = await _run_reship(app, auth_token, owner, demo.key, order_id)
+
+    assert (result.outcome, result.reason) == ("needs_human", "order_already_refunded")
+    assert result.draft_reply == NEEDS_HUMAN_REPLY
+    assert (action.status, reshipments) == (ActionStatus.FAILED, 0)

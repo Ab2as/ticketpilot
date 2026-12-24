@@ -29,14 +29,10 @@ from app.models.enums import ActionStatus, PaymentStatus
 from app.models.support import Action, AgentRun, Ticket
 from seed.data import ANCHOR, DEMO_CUSTOMERS
 from tests.db import migrate, seed, temporary_database
-from ticketpilot_mcp import actions, repository
-from ticketpilot_mcp.actions import (
-    IssueRefundInput,
-    RecordRiskInput,
-    RecordRiskOut,
-    RefundResultOut,
-)
+from ticketpilot_mcp import actions, refunds, repository
+from ticketpilot_mcp.actions import RecordRiskInput, RecordRiskOut
 from ticketpilot_mcp.db import create_read_only_engine, create_write_engine
+from ticketpilot_mcp.refunds import REFUND, IssueRefundInput, RefundResultOut
 
 pytestmark = [pytest.mark.anyio, pytest.mark.usefixtures("duplicate_rule_off")]
 
@@ -175,7 +171,7 @@ def _params(case: PaymentCase, **overrides: Any) -> IssueRefundInput:
 
 async def _refund(writer: Sessions, params: IssueRefundInput, cap: int = NO_CAP) -> RefundResultOut:
     async with writer() as session:
-        return await actions.issue_refund(session, params, now=ANCHOR, auto_cap_paise=cap)
+        return await actions.run_action(session, REFUND, params, now=ANCHOR, auto_cap_paise=cap)
 
 
 async def _record_risk(
@@ -190,7 +186,9 @@ async def _record_risk(
     """refunds: the 30-day count the score used; by default the true count right now."""
     async with writer() as session:
         if refunds is None:
-            refunds = await repository.count_recent_refunds(session, params.customer_id, now=ANCHOR)
+            refunds = await repository.count_recent_refunds_and_reships(
+                session, params.customer_id, now=ANCHOR
+            )
         fields: dict[str, Any] = {
             "customer_id": params.customer_id,
             "run_id": params.run_id,
@@ -198,7 +196,7 @@ async def _record_risk(
             "risk_score": score,
             "risk_breakdown": {"factors": [{"factor": "amount", "points": score}]},
             "route": route,
-            "refunds_last_30_days": refunds,
+            "refunds_and_reships_last_30_days": refunds,
         }
         return await actions.record_risk(
             session, RecordRiskInput(**(fields | overrides)), auto_cap_paise=cap
@@ -214,7 +212,7 @@ async def _cleared(writer: Sessions, params: IssueRefundInput) -> RefundResultOu
 
 async def _recent(writer: Sessions, customer_id: uuid.UUID) -> int:
     async with writer() as session:
-        return await repository.count_recent_refunds(session, customer_id, now=ANCHOR)
+        return await repository.count_recent_refunds_and_reships(session, customer_id, now=ANCHOR)
 
 
 async def _payment(owner: Sessions, payment_id: uuid.UUID) -> Payment:
@@ -428,7 +426,7 @@ async def test_execute_revalidates_after_payment_changed(
     result = await _refund(writer, _params(case, amount_paise=case.amount_paise, dry_run=False))
 
     [row] = await _actions_for(owner, f"{case.run_id}:0")
-    assert not result.ok and result.error == actions.EXCEEDS_REFUNDABLE
+    assert not result.ok and result.error == refunds.EXCEEDS_REFUNDABLE
     assert row.status == ActionStatus.FAILED
     assert (await _payment(owner, case.payment_id)).refunded_amount_paise == 100
 
@@ -464,7 +462,7 @@ async def test_record_risk_stores_score_and_breakdown(
         "factors": [{"factor": "amount", "points": 20, "detail": ""}],
         "route_reasons": [],
         "route": "auto",
-        "scored_refunds_last_30_days": await _recent(writer, case.customer_id),
+        "scored_refunds_and_reships_last_30_days": await _recent(writer, case.customer_id),
     }
     assert (await _payment(owner, case.payment_id)).refunded_amount_paise == 0
 
@@ -578,7 +576,7 @@ async def test_record_risk_retry_with_same_values_is_a_replay(
 async def test_over_refund_is_rejected(writer: Sessions, case: PaymentCase) -> None:
     result = await _refund(writer, _params(case, amount_paise=case.amount_paise + 1))
 
-    assert not result.ok and result.error == actions.EXCEEDS_REFUNDABLE
+    assert not result.ok and result.error == refunds.EXCEEDS_REFUNDABLE
 
 
 async def test_over_refund_after_partial_refund_is_rejected(
@@ -592,7 +590,7 @@ async def test_over_refund_after_partial_refund_is_rejected(
         writer, _params(case, idempotency_key=f"{case.run_id}:1", amount_paise=rest + 1)
     )
 
-    assert not result.ok and result.error == actions.EXCEEDS_REFUNDABLE
+    assert not result.ok and result.error == refunds.EXCEEDS_REFUNDABLE
 
 
 async def test_fully_refunded_payment_cannot_be_refunded_again(
@@ -606,7 +604,7 @@ async def test_fully_refunded_payment_cannot_be_refunded_again(
         writer, _params(case, idempotency_key=f"{case.run_id}:1", amount_paise=1)
     )
 
-    assert not result.ok and result.error == actions.ALREADY_REFUNDED
+    assert not result.ok and result.error == refunds.ALREADY_REFUNDED
 
 
 async def test_another_customers_payment_is_rejected_like_a_missing_one(
@@ -619,7 +617,7 @@ async def test_another_customers_payment_is_rejected_like_a_missing_one(
         writer, _params(case, payment_id=uuid.uuid4(), idempotency_key=f"{case.run_id}:1")
     )
 
-    assert not foreign.ok and foreign.error == actions.PAYMENT_NOT_FOUND
+    assert not foreign.ok and foreign.error == refunds.PAYMENT_NOT_FOUND
     assert missing.error == foreign.error
     assert foreign.refundable_before_paise is None  # nothing about the payment leaks
     assert (await _payment(owner, other.payment_id)).refunded_amount_paise == 0
@@ -638,7 +636,7 @@ async def test_payment_that_was_never_charged_is_rejected(
 
     result = await _refund(writer, _params(case))
 
-    assert not result.ok and result.error == actions.NOT_REFUNDABLE
+    assert not result.ok and result.error == refunds.NOT_REFUNDABLE
 
 
 @pytest.mark.parametrize("amount", [0, -1])
@@ -766,7 +764,9 @@ async def test_recount_uses_the_same_count_as_get_customer(
     writer: Sessions, demo_many_refunds: uuid.UUID
 ) -> None:
     async with writer() as session:
-        count = await repository.count_recent_refunds(session, demo_many_refunds, now=ANCHOR)
+        count = await repository.count_recent_refunds_and_reships(
+            session, demo_many_refunds, now=ANCHOR
+        )
 
     assert count == 5
 
@@ -787,7 +787,7 @@ def _risk_input(**overrides: Any) -> RecordRiskInput:
         "risk_score": 20,
         "risk_breakdown": {"factors": [{"factor": "amount", "points": 5, "detail": "x"}]},
         "route": "auto",
-        "refunds_last_30_days": 0,
+        "refunds_and_reships_last_30_days": 0,
     }
     return RecordRiskInput(**(fields | overrides))
 
@@ -822,7 +822,7 @@ def test_record_risk_needs_the_scored_refund_count() -> None:
             route="auto",
         )
     with pytest.raises(ValidationError):
-        _risk_input(refunds_last_30_days=-1)
+        _risk_input(refunds_and_reships_last_30_days=-1)
 
 
 def test_record_risk_accepts_the_graphs_full_breakdown() -> None:

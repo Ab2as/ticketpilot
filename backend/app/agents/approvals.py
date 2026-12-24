@@ -1,13 +1,15 @@
-"""A person's decision on a held refund: approve (perhaps with a lower amount), reject, undo.
+"""A person's decision on a held refund or reship: approve (a refund perhaps with a lower
+amount), reject, undo.
 
-This module records decisions and keeps the ticket in step. It never changes a payment: the
-MCP server does that (execute_approved_refund, undo_refund) and reads the decision itself.
+This module records decisions and keeps the ticket in step. It never changes a payment
+or a shipment: the MCP server does that (execute_approved_action, undo_action) and reads the
+decision itself.
 
 Approving stores the decision first and executes second, so a crash or an unreachable MCP
 server in between leaves the action "approved" and the same approval can be sent again. The
-MCP server executes one idempotency key at most once, so a repeat never refunds twice. After
+MCP server executes one idempotency key at most once, so a repeat never acts twice. After
 each call the action row, not the tool's answer, says what happened: an answer can be lost
-after the refund was committed.
+after the change was committed.
 
 Lock order here: action, then run and ticket. No transaction is open during an MCP call.
 """
@@ -24,17 +26,20 @@ from sqlalchemy import and_, func, or_, select, true
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agents.mcp_client import McpConfigError, ToolResult
-from app.agents.replies import NEEDS_HUMAN_REPLY, refund_reply
+from app.agents.replies import NEEDS_HUMAN_REPLY, refund_reply, reship_reply
 from app.agents.runner import ToolsFactory
 from app.core.config import Settings
 from app.models.business import Payment
 from app.models.enums import ActionStatus, ApprovalDecision, TicketStatus
 from app.models.support import Action, AgentRun, Approval, Ticket
+from app.safety.handover import HANDOVER_REASONS, handover_reason_for
 from app.safety.risk_config import BLOCK_ABOVE
 
 logger = logging.getLogger("ticketpilot.approvals")
 
 REFUND_TOOL = "issue_refund"
+RESHIP_TOOL = "reship_order"
+ACTION_TOOLS = (REFUND_TOOL, RESHIP_TOOL)
 
 # A run without an outcome is still going, or its process died before saving it. After this
 # long it is dead (well beyond the default step limit times LLM timeout and retries), so a person
@@ -49,10 +54,11 @@ _ENDINGS: dict[ActionStatus, tuple[str, str]] = {
     ActionStatus.REJECTED: ("needs_human", "rejected_by_reviewer"),
     ActionStatus.UNDONE: ("needs_human", "refund_undone"),
 }
+RESHIP_UNDONE = "reship_undone"
 
 
 class ActionNotFoundError(Exception):
-    """No refund action with this id."""
+    """No refund or reship with this id."""
 
 
 class DecisionConflictError(Exception):
@@ -60,7 +66,7 @@ class DecisionConflictError(Exception):
 
 
 class InvalidEditError(Exception):
-    """The edited amount is not lower than the proposed amount."""
+    """This edit is not allowed. The message is safe to return."""
 
 
 class ExecutionUnavailableError(Exception):
@@ -94,6 +100,8 @@ class ActionOutcome(BaseModel):
     risk_score: int | None
     executed_at: datetime | None
     undone_at: datetime | None
+    # Why it was refused at execution.
+    error: str | None
     customer_reply: str
 
 
@@ -110,7 +118,7 @@ class ApprovalService:
         self._settings = settings
 
     async def pending(self, limit: int) -> list[PendingAction]:
-        """Refunds that need a person, oldest first: to decide, or to finish a cut-off step.
+        """Actions that need a person, oldest first: to decide, or to finish a cut-off step.
 
         Cut off means approved but not executed, or changed by the MCP server while the run
         and ticket do not show it yet (see _apply_ending).
@@ -119,8 +127,8 @@ class ApprovalService:
         unsettled = [
             and_(
                 Action.status == status,
-                reason != _ENDINGS[status][1],
-                # Without an approval the refund was automatic; the runner settles those.
+                reason.not_in(_settled_reasons(status)),
+                # Without an approval the action was automatic; the runner settles those.
                 Approval.id.is_not(None) if status != ActionStatus.UNDONE else true(),
             )
             for status in (
@@ -135,7 +143,7 @@ class ApprovalService:
             .join(AgentRun, Action.run_id == AgentRun.id)
             .outerjoin(Approval, Approval.action_id == Action.id)
             .where(
-                Action.tool == REFUND_TOOL,
+                Action.tool.in_(ACTION_TOOLS),
                 or_(
                     Action.status.in_([ActionStatus.PENDING_APPROVAL, ActionStatus.APPROVED]),
                     *unsettled,
@@ -174,8 +182,10 @@ class ApprovalService:
         decision = ApprovalDecision.APPROVED if edited is None else ApprovalDecision.EDITED
         async with self._sessionmaker() as session:
             action, run = await _lock(session, action_id)
+            if amount_paise is not None and action.tool != REFUND_TOOL:
+                raise InvalidEditError("Only a refund can be approved with a lower amount")
             if amount_paise is not None and amount_paise >= action.params["amount_paise"]:
-                raise InvalidEditError
+                raise InvalidEditError("amount_paise must be lower than the proposed amount")
             if action.status == ActionStatus.PENDING_APPROVAL:
                 if action.risk_score is None or action.risk_score > BLOCK_ABOVE:
                     raise DecisionConflictError("Action is above the risk limit")
@@ -189,14 +199,14 @@ class ApprovalService:
 
         result = None
         if execute:
-            result = await self._call("execute_approved_refund", {"idempotency_key": key})
+            result = await self._call("execute_approved_action", {"idempotency_key": key})
         outcome = await self._settle(action_id)
         if outcome.status == ActionStatus.APPROVED:
             raise _unfinished(result)
         if outcome.status != ActionStatus.EXECUTED:
             raise DecisionConflictError(
-                f"No refund was made, the action is {outcome.status.value}"
-                + _refusal(result, prefix=": ")
+                f"Nothing was done, the action is {outcome.status.value}"
+                + (f": {outcome.error}" if outcome.error else "")
             )
         return outcome
 
@@ -224,7 +234,7 @@ class ApprovalService:
         result = None
         if execute:
             args = {"idempotency_key": key, "requested_by": reviewer}
-            result = await self._call("undo_refund", args)
+            result = await self._call("undo_action", args)
         outcome = await self._settle(action_id, only=ActionStatus.UNDONE)
         if outcome.status != ActionStatus.UNDONE:
             refusal = _refusal(result)
@@ -260,12 +270,15 @@ class ApprovalService:
         return None
 
     async def _settle(
-        self, action_id: uuid.UUID, *, only: ActionStatus | None = None
+        self,
+        action_id: uuid.UUID,
+        *,
+        only: ActionStatus | None = None,
     ) -> ActionOutcome:
         """Read what really happened to the action and bring its run and ticket in line.
 
         only: leave them alone unless the action now has this status. An undo that did not
-        happen must not touch the ticket of a refund that ran automatically.
+        happen must not touch the ticket of an action that ran automatically.
         """
         async with self._sessionmaker() as session:
             action, run = await _lock(session, action_id)
@@ -278,9 +291,11 @@ class ApprovalService:
 
 
 async def _lock(session: AsyncSession, action_id: uuid.UUID) -> tuple[Action, AgentRun]:
-    """The refund action, locked, and its run. Decisions on one action happen one at a time."""
+    """The action, locked, and its run. Decisions on one action happen one at a time."""
     action = await session.scalar(
-        select(Action).where(Action.id == action_id, Action.tool == REFUND_TOOL).with_for_update()
+        select(Action)
+        .where(Action.id == action_id, Action.tool.in_(ACTION_TOOLS))
+        .with_for_update()
     )
     if action is None:
         raise ActionNotFoundError
@@ -326,14 +341,31 @@ async def _require_same_approval(
         raise DecisionConflictError("Action was already approved with a different amount")
 
 
+def _settled_reasons(status: ActionStatus) -> set[str]:
+    """The run reasons that say this status was already carried over to the run and ticket."""
+    reasons = {_ENDINGS[status][1]}
+    if status == ActionStatus.FAILED:
+        reasons.update(HANDOVER_REASONS.values())
+    if status == ActionStatus.UNDONE:
+        reasons.add(RESHIP_UNDONE)
+    return reasons
+
+
 async def _apply_ending(session: AsyncSession, action: Action, run: AgentRun) -> ActionOutcome:
     """Set the run's outcome and reply and the ticket's status, once per action status."""
     status = ActionStatus(action.status)
     undo = action.undo_payload or {}
     ending = _ENDINGS.get(status)
-    if ending is not None and run.graph_state.get("reason") != ending[1]:
+    if ending is not None and run.graph_state.get("reason") not in _settled_reasons(status):
+        reason = ending[1]
+        if status == ActionStatus.FAILED:
+            reason = handover_reason_for(action.error) or reason
+        if status == ActionStatus.UNDONE and action.tool == RESHIP_TOOL:
+            reason = RESHIP_UNDONE
         reply = NEEDS_HUMAN_REPLY
-        if status == ActionStatus.EXECUTED:
+        if status == ActionStatus.EXECUTED and action.tool == RESHIP_TOOL:
+            reply = reship_reply()
+        elif status == ActionStatus.EXECUTED:
             amount = undo["amount_paise"]
             payment = await session.get_one(Payment, uuid.UUID(undo["payment_id"]))
             refunded = undo["previous_refunded_amount_paise"] + amount
@@ -341,7 +373,7 @@ async def _apply_ending(session: AsyncSession, action: Action, run: AgentRun) ->
         run.graph_state = {
             **run.graph_state,
             "outcome": ending[0],
-            "reason": ending[1],
+            "reason": reason,
             "draft_reply": reply,
         }
         ticket = await session.get_one(Ticket, run.ticket_id, with_for_update=True)
@@ -360,6 +392,7 @@ def _outcome(action: Action, run: AgentRun) -> ActionOutcome:
         risk_score=action.risk_score,
         executed_at=action.executed_at,
         undone_at=action.undone_at,
+        error=action.error,
         customer_reply=run.graph_state.get("draft_reply") or NEEDS_HUMAN_REPLY,
     )
 
@@ -369,11 +402,11 @@ def _unfinished(result: ToolResult | None) -> Exception:
     return ExecutionUnavailableError() if result is None else ExecutionFailedError()
 
 
-def _refusal(result: ToolResult | None, prefix: str = "") -> str:
+def _refusal(result: ToolResult | None) -> str:
     """Why the tool refused, when it answered with a refusal (ok=False in its data)."""
     data = result.data if result is not None and result.ok else None
     error = data.get("error") if isinstance(data, dict) else None
-    return f"{prefix}{error}" if error else ""
+    return str(error) if error else ""
 
 
 def _log_failure(tool: str, error: str) -> None:

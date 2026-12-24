@@ -27,7 +27,7 @@ from app.models.enums import ActionStatus
 from app.models.support import Action
 from seed.data import ANCHOR, DEMO_CUSTOMERS
 from tests.db import migrate, seed, temporary_database
-from ticketpilot_mcp import actions
+from ticketpilot_mcp import actions, refunds
 from ticketpilot_mcp.db import create_write_engine
 
 pytestmark = pytest.mark.anyio
@@ -190,7 +190,7 @@ async def test_execution_checks_again_that_the_other_charge_still_stands(
 
     result = await _refund(writer, _params(case, amount_paise=AMOUNT, dry_run=False))
 
-    assert not result.ok and result.error == actions.NOT_DUPLICATE_ANYMORE
+    assert not result.ok and result.error == refunds.NOT_DUPLICATE_ANYMORE
     [row] = await _actions_for(owner, params.idempotency_key)
     assert row.status == ActionStatus.FAILED
     assert (await _payment(owner, case.payment_id)).refunded_amount_paise == 0
@@ -210,10 +210,10 @@ async def test_a_refused_dry_run_says_nothing_about_duplicates(writer: Sessions)
     unknown = PaymentCase(CUSTOMER, uuid.uuid4(), AMOUNT, uuid.uuid4())
     # The run row does not exist, so only the check itself is called.
     async with writer() as session:
-        payment = await actions._owned_payment(
+        payment = await refunds._owned_payment(
             session, unknown.customer_id, unknown.payment_id, lock=False
         )
-        assert await actions._is_confirmed_duplicate(session, payment, AMOUNT) is False
+        assert await refunds.is_confirmed_duplicate(session, payment, AMOUNT) is False
 
 
 @pytest.mark.parametrize("decision", [ActionStatus.UNDONE, ActionStatus.REJECTED])
@@ -227,11 +227,9 @@ async def test_a_refund_a_person_undid_or_rejected_is_not_made_again_automatical
     if decision == ActionStatus.UNDONE:
         await _record_risk(writer, params)
         await _refund(writer, _params(case, amount_paise=AMOUNT, dry_run=False))
-        undo = actions.UndoRefundInput(
-            idempotency_key=params.idempotency_key, requested_by="a person"
-        )
+        undo = actions.UndoInput(idempotency_key=params.idempotency_key, requested_by="a person")
         async with writer() as session:
-            assert (await actions.undo_refund(session, undo, now=ANCHOR)).ok
+            assert (await actions.undo_action(session, undo, now=ANCHOR)).ok
     else:
         async with owner() as session:
             await session.execute(
@@ -248,6 +246,6 @@ async def test_a_refund_a_person_undid_or_rejected_is_not_made_again_automatical
     dry = await _refund(writer, again)
 
     assert dry.ok and dry.confirmed_duplicate is False  # a person can still approve it
-    with pytest.raises(ToolError, match=actions.AUTO_NEEDS_DUPLICATE):
+    with pytest.raises(ToolError, match=refunds.AUTO_NEEDS_DUPLICATE):
         await _record_risk(writer, again)
     assert (await _payment(owner, target.payment_id)).refunded_amount_paise == 0
