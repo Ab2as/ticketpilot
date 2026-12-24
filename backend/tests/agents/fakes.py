@@ -33,6 +33,11 @@ def propose_refund_step(
     return decision(thought="refund it", action="propose", proposal=proposal)
 
 
+def propose_reship_step(order_id: str, reason: str = "Lost by the carrier", **extra: Any) -> str:
+    proposal = {"action": "reship_order", "order_id": order_id, "reason": reason, **extra}
+    return decision(thought="send it again", action="propose", proposal=proposal)
+
+
 def triage_step(
     category: str = "delivery_issue",
     priority: str = "medium",
@@ -104,7 +109,10 @@ def always_failing_llm(times: int) -> FakeLLM:
 
 
 def customer(
-    plan: str = "pro", lifetime_value_paise: int = 10_000_000, refunds_last_30_days: int = 0
+    plan: str = "pro",
+    lifetime_value_paise: int = 10_000_000,
+    refunds_last_30_days: int = 0,
+    reships_last_30_days: int = 0,
 ) -> ToolResult:
     """A get_customer result; the default profile scores low risk."""
     return ToolResult(
@@ -120,13 +128,14 @@ def customer(
                 "refunded_payments_count": refunds_last_30_days,
                 "total_refunded_paise": 0,
                 "refunds_last_30_days": refunds_last_30_days,
+                "reships_last_30_days": reships_last_30_days,
             },
         },
     )
 
 
 class RefundTools(FakeTools):
-    """Write tools and get_customer for the act node. down: issue_refund is unreachable."""
+    """Write tools and get_customer for the act node. down: the write tool is unreachable."""
 
     def __init__(
         self,
@@ -135,6 +144,7 @@ class RefundTools(FakeTools):
         down: bool = False,
         profile: ToolResult | str | None = None,
         record: ToolResult | None = None,
+        write_tool: str = "issue_refund",
     ) -> None:
         super().__init__({"get_customer": profile or customer()})
         self._dry = dry_run or ToolResult(
@@ -156,15 +166,30 @@ class RefundTools(FakeTools):
             },
         )
         self._record = record
+        self._write_tool = write_tool
         self._down = down
 
     async def call(self, name: str, args: dict[str, Any]) -> ToolResult:
         if name == "record_risk":
             self.calls.append((name, dict(args)))
             return self._record or ToolResult(ok=True, data={"status": "proposed"})
-        if name != "issue_refund":
+        if name != self._write_tool:
             return await super().call(name, args)
         self.calls.append((name, dict(args)))
         if self._down:
             raise ToolUnavailableError("connection refused")
         return self._dry if args["dry_run"] else self._exec
+
+
+def reship_tools(
+    dry: dict[str, Any] | None = None, execute: dict[str, Any] | None = None, **kwargs: Any
+) -> RefundTools:
+    """Like RefundTools, for reship_order: by default a lost order of 500 paise."""
+    dry_run = {"ok": True, "amount_paise": 500, "confirmed_lost": True, **(dry or {})}
+    executed = {"ok": True, "reshipment_id": "66666666-6666-4666-8666-666666666666"}
+    return RefundTools(
+        dry_run=ToolResult(ok=True, data=dry_run),
+        execute=ToolResult(ok=True, data=executed if execute is None else execute),
+        write_tool="reship_order",
+        **kwargs,
+    )

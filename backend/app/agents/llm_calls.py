@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
+from pydantic_core import ErrorDetails
 
 from app.core.config import Settings
 from app.core.llm import ChatMessage, LLMError, LLMProvider, LLMResponse
@@ -45,13 +46,22 @@ def clean_name(text: str) -> str:
     return re.sub(r"[^\w-]", "?", text[:_MAX_NAME_CHARS])
 
 
+def _path(loc: tuple[int | str, ...]) -> str:
+    """The field as the model wrote it. For a proposal pydantic adds its kind after "proposal"."""
+    parts = [*loc[:1], *loc[2:]] if loc[:1] == ("proposal",) and len(loc) > 2 else loc
+    return ".".join(clean_name(str(part)) for part in parts) or "answer"
+
+
+def _message(error: ErrorDetails) -> str:
+    if error["type"] == "union_tag_invalid":  # pydantic's message repeats the model's text
+        return f"action should be {error['ctx']['expected_tags']}"
+    return error["msg"]
+
+
 def describe_problems(exc: ValidationError) -> str:
     """Which fields were wrong and what is allowed, capped and without the model's values."""
-    errors = exc.errors(include_url=False, include_input=False, include_context=False)
-    problems = [
-        f"{'.'.join(clean_name(str(part)) for part in e['loc']) or 'answer'}: {e['msg']}"
-        for e in errors[:_MAX_PROBLEMS]
-    ]
+    errors = exc.errors(include_url=False, include_input=False)
+    problems = [f"{_path(e['loc'])}: {_message(e)}" for e in errors[:_MAX_PROBLEMS]]
     return "; ".join(problems)[:MAX_PROBLEM_CHARS]
 
 

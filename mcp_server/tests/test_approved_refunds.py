@@ -261,7 +261,7 @@ async def test_higher_refund_count_alone_does_not_refuse_an_approved_refund(
     after = (await _action(owner, held)).risk_breakdown
     assert result.ok
     assert before is not None and after is not None
-    key = "scored_refunds_last_30_days"
+    key = "scored_refunds_and_reships_last_30_days"
     assert after[key] == before[key] + 1
 
 
@@ -335,7 +335,7 @@ async def test_automatic_and_approved_refunds_race_for_one_customer(
     await _cleared(writer, _params(auto))
     scored = (await _action(owner, auto)).risk_breakdown
     assert scored is not None
-    count = scored["scored_refunds_last_30_days"]
+    count = scored["scored_refunds_and_reships_last_30_days"]
 
     approved, automatic = await asyncio.wait_for(
         asyncio.gather(_execute(writer, held), _refund(writer, _params(auto, dry_run=False))),
@@ -347,11 +347,11 @@ async def test_automatic_and_approved_refunds_race_for_one_customer(
     breakdown = (await _action(owner, held)).risk_breakdown
     assert breakdown is not None
     if automatic.ok:
-        assert breakdown["scored_refunds_last_30_days"] == count + 1
+        assert breakdown["scored_refunds_and_reships_last_30_days"] == count + 1
         assert (await _payment(owner, auto.payment_id)).refunded_amount_paise == 500
     else:
         assert automatic.error == actions.REFUND_COUNT_CHANGED
-        assert breakdown["scored_refunds_last_30_days"] == count
+        assert breakdown["scored_refunds_and_reships_last_30_days"] == count
         assert (await _payment(owner, auto.payment_id)).refunded_amount_paise == 0
 
 

@@ -1,5 +1,8 @@
 """Checks on draft replies, enforced in code, not only in the prompt.
 
+A reply must also never tell the customer that they are not eligible for a refund or a
+replacement: a person decides that. General policy ("opened items are not eligible") is fine.
+
 The agent has no write tools yet, so a reply must never say or promise that an action
 (refund, reshipment, plan change, password reset) was or will be taken.
 """
@@ -31,3 +34,34 @@ _CLAIM = re.compile("|".join(f"(?:{p})" for p in _PATTERNS), re.IGNORECASE)
 def claims_action(text: str) -> bool:
     """True if the reply says or promises that an action was or will be taken."""
     return _CLAIM.search(text) is not None
+
+
+# This customer and their order. General policy talks about neither.
+_THEIRS = r"(?:you|your|it|(?:this|the)\s+(?:order|payment|parcel|purchase|item))"
+_NOT = rf"(?:\bnot|\bno\s+longer|n{_APOS}t)"
+_CANNOT = (
+    rf"(?:cannot|can\s+not|can{_APOS}t|(?:not\s+able|unable)\s+to|"
+    rf"(?:will\s+not|won{_APOS}t)\s+be\s+able\s+to)"
+)
+_OFFER = r"(?:offer|give|issue|process|send|provide|make|approve)"
+_GOODS = r"(?:refund|re-?ship|replace)"
+_SAME = r"[^.,;!?\n]*"  # the rest of the same part of the sentence
+_DENIAL_PATTERNS = [
+    # "you aren't currently eligible", "the payment doesn't qualify"
+    rf"\b{_THEIRS}\b{_SAME}{_NOT}\s+(?:\w+\s+){{0,2}}(?:eligible|entitled|qualif)",
+    rf"\b{_THEIRS}\b{_SAME}\bineligible\b",
+    # "it can't be sent again", "your order cannot be reshipped"
+    rf"\b{_THEIRS}\b{_SAME}\b{_CANNOT}\s+be\s+(?:{_GOODS}|sent\s+(?:out\s+)?again)",
+    # "we can't refund this order", "we are unable to send a replacement for your order". Not "I":
+    # the agent may say what it cannot do itself.
+    rf"\bwe\b\s+(?:are\s+)?(?:{_CANNOT}|(?:do\s+not|don{_APOS}t)(?=\s+{_OFFER}))\s+"
+    rf"(?:{_OFFER}\s+)?(?:you\s+)?(?:an?\s+|another\s+|the\s+|any\s+)?{_GOODS}{_SAME}\b{_THEIRS}\b",
+    # "a refund is not possible for this order"
+    rf"\b{_GOODS}\w*\s+(?:is|are)\s*{_NOT}\s+(?:possible|available)\b{_SAME}\b{_THEIRS}\b",
+]
+_DENIAL = re.compile("|".join(f"(?:{p})" for p in _DENIAL_PATTERNS), re.IGNORECASE)
+
+
+def denies_eligibility(text: str) -> bool:
+    """True if the reply tells the customer that they will not get a refund or a replacement."""
+    return _DENIAL.search(text) is not None

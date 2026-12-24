@@ -10,15 +10,20 @@ from typing import Annotated, Any
 
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
-from sqlalchemy import String, cast, func, select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.business import Order, Payment
 from app.models.enums import ActionStatus, PaymentStatus
 from app.models.support import Action
-from ticketpilot_mcp.kinds import ActionInput, ActionKind, ActionResultOut, Reason
-
-TOOL = "issue_refund"
+from app.safety.handover import ORDER_RESHIPPED
+from ticketpilot_mcp.kinds import (
+    ActionInput,
+    ActionKind,
+    ActionResultOut,
+    Reason,
+)
+from ticketpilot_mcp.order_rules import has_active_reship, person_refused
 
 PAYMENT_NOT_FOUND = "payment not found for this customer"
 NOT_REFUNDABLE = "payment was never charged, so it cannot be refunded"
@@ -71,6 +76,8 @@ class RefundKind(ActionKind[IssueRefundInput, RefundResultOut, Payment]):
     async def violation(
         self, session: AsyncSession, target: Payment | None, params: IssueRefundInput
     ) -> str | None:
+        if target is not None and await has_active_reship(session, target.order_id):
+            return ORDER_RESHIPPED
         return _rule_violation(target, params.amount_paise)
 
     async def auto_rule_met(
@@ -247,8 +254,7 @@ async def is_confirmed_duplicate(
     same amount, and the order is still paid in full afterwards (two equal part payments are not
     a duplicate). After one of a pair is refunded, the other is no longer a duplicate.
 
-    False too once a person undid or rejected a refund on the order: asking again must not
-    override them.
+    False too once a person undid or rejected a refund or a reship of the order (person_refused).
     """
     if (
         payment is None
@@ -268,7 +274,7 @@ async def is_confirmed_duplicate(
         )
         .limit(1)
     )
-    if other is None or await _person_refused_refund(session, payment.order_id):
+    if other is None or await person_refused(session, payment.order_id):
         return False
     order_amount = await session.scalar(
         select(Order.amount_paise).where(Order.id == payment.order_id)
@@ -279,18 +285,3 @@ async def is_confirmed_duplicate(
         )
     )
     return order_amount is not None and int(paid or 0) - amount_paise >= order_amount
-
-
-async def _person_refused_refund(session: AsyncSession, order_id: uuid.UUID) -> bool:
-    """Whether a person undid or rejected a refund of any payment on this order."""
-    payment_ids = select(cast(Payment.id, String)).where(Payment.order_id == order_id)
-    refused = await session.scalar(
-        select(Action.id)
-        .where(
-            Action.tool == TOOL,
-            Action.status.in_((ActionStatus.UNDONE.value, ActionStatus.REJECTED.value)),
-            Action.params["payment_id"].astext.in_(payment_ids),
-        )
-        .limit(1)
-    )
-    return refused is not None

@@ -7,7 +7,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import BigInteger, CheckConstraint, DateTime, ForeignKey, String, text
+from sqlalchemy import BigInteger, CheckConstraint, DateTime, ForeignKey, Index, String, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -66,7 +66,16 @@ class Payment(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
 
 class Shipment(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
     __tablename__ = "shipments"
-    __table_args__ = (enum_check("status", ShipmentStatus),)
+    __table_args__ = (
+        enum_check("status", ShipmentStatus),
+        # One active reshipment per order; undone (cancelled) ones do not count.
+        Index(
+            "uq_shipments_active_reshipment",
+            "order_id",
+            unique=True,
+            postgresql_where=text("is_reshipment AND status <> 'cancelled'"),
+        ),
+    )
 
     order_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("orders.id", ondelete="RESTRICT"), index=True
@@ -74,3 +83,4 @@ class Shipment(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
     carrier: Mapped[str] = mapped_column(String(64))
     status: Mapped[str] = mapped_column(String(32))
     last_event_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    is_reshipment: Mapped[bool] = mapped_column(server_default=text("false"))

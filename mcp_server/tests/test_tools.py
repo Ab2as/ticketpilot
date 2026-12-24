@@ -58,7 +58,7 @@ async def first_order_id(client: Client, customer: DemoCustomer) -> str:
 
 
 READ_TOOLS = {"get_customer", "get_orders", "get_payments", "get_shipment", "search_kb"}
-RUN_WRITE_TOOLS = {"issue_refund", "record_risk"}
+RUN_WRITE_TOOLS = {"issue_refund", "reship_order", "record_risk"}
 # Called by the admin API. They take the action's key and read the rest from the database.
 ADMIN_WRITE_TOOLS = {"execute_approved_action": set(), "undo_action": {"requested_by"}}
 WRITE_TOOLS = RUN_WRITE_TOOLS | set(ADMIN_WRITE_TOOLS)
@@ -131,6 +131,7 @@ async def test_get_customer_returns_profile_and_refund_history(
         "refunded_payments_count": 5,
         "total_refunded_paise": sum(p["refunded_amount_paise"] for p in expected_refunds),
         "refunds_last_30_days": 5,
+        "reships_last_30_days": 0,
     }
 
 
@@ -143,6 +144,7 @@ async def test_get_customer_without_refunds_has_empty_history(
         "refunded_payments_count": 0,
         "total_refunded_paise": 0,
         "refunds_last_30_days": 0,
+        "reships_last_30_days": 0,
     }
 
 

@@ -1,7 +1,7 @@
 """The steps every write action goes through. All database writes of the MCP server start here.
 
 What differs per tool (rules, the change itself, its reversal) is an ActionKind in KINDS; see
-kinds.py and refunds.py.
+kinds.py, refunds.py and reships.py.
 
 The agent graph calls these per action, never on the LLM's request:
 1. run_action(dry_run=True) checks the rules and writes an audit row (status "proposed", or
@@ -10,8 +10,8 @@ The agent graph calls these per action, never on the LLM's request:
    "proposed", "approval" makes it "pending_approval", "blocked" makes it "blocked".
 3. run_action(dry_run=False) with the same idempotency key runs only for a row scored
    "auto" below the approval threshold and not above the automatic cap. Under a per-customer
-   lock it recounts the customer's recent refunds (_refund_count_changed), re-checks the
-   rules with the target row locked, makes the change and marks the audit row "executed"
+   lock it re-checks the rules with the target row locked, recounts the customer's recent refunds
+   and reships (_refund_count_changed), makes the change and marks the audit row "executed"
    with an undo payload.
 
 An action runs automatically only if its kind's auto_rule_met says our own data shows it is
@@ -49,11 +49,12 @@ from app.safety.risk import RiskInput, assess
 from app.safety.risk_config import AUTO_BELOW
 from ticketpilot_mcp.kinds import ActionInput, ActionKind, ActionResultOut, IdempotencyKey
 from ticketpilot_mcp.refunds import REFUND
-from ticketpilot_mcp.repository import count_recent_refunds
+from ticketpilot_mcp.repository import count_recent_refunds_and_reships
+from ticketpilot_mcp.reships import RESHIP
 from ticketpilot_mcp.schemas import _Input
 
 AnyKind = ActionKind[Any, Any, Any]
-KINDS: dict[str, AnyKind] = {kind.tool: kind for kind in (REFUND,)}
+KINDS: dict[str, AnyKind] = {kind.tool: kind for kind in (REFUND, RESHIP)}
 
 DRY_RUN_REQUIRED = "execution needs a successful dry run with this idempotency key"
 KEY_REUSED = "this idempotency key was already used with different parameters"
@@ -63,13 +64,13 @@ NOT_WAITING_FOR_SCORE = "action was already scored or not waiting for a score"
 AUTO_NEEDS_LOW_SCORE = f"route 'auto' needs a risk score below {AUTO_BELOW}"
 AUTO_ABOVE_CAP = "route 'auto' is not allowed above the auto-refund cap"
 REFUND_COUNT_CHANGED = (
-    "the customer was refunded again after this action was scored; it needs a person"
+    "the customer got another refund or reship after this action was scored; it needs a person"
 )
 NOT_APPROVED = "no approved action with this idempotency key"
 BLOCKED_AT_APPROVAL = "the risk score is now above the block threshold; nothing was done"
 NOT_UNDOABLE = "no executed action with this idempotency key"
 # Keys of actions.risk_breakdown set by the server, never taken from the caller.
-_SCORED_COUNT_KEY = "scored_refunds_last_30_days"
+_SCORED_COUNT_KEY = "scored_refunds_and_reships_last_30_days"
 
 RiskRoute = Literal["auto", "approval", "blocked"]
 _HELD_STATUS: dict[str, ActionStatus] = {
@@ -110,9 +111,9 @@ class RecordRiskInput(_Input):
     risk_score: int = Field(ge=0, le=100)
     risk_breakdown: RiskBreakdownIn
     route: RiskRoute
-    # The customer's refunds_last_30_days the score was computed with; execution refuses if
+    # The customer's refunds and reships the score was computed with; execution refuses if
     # the recount is higher.
-    refunds_last_30_days: int = Field(ge=0)
+    refunds_and_reships_last_30_days: int = Field(ge=0)
 
 
 class RecordRiskOut(BaseModel):
@@ -208,7 +209,8 @@ async def _execute[P: ActionInput, R: ActionResultOut, T](
     if action is None:
         raise ToolError(DRY_RUN_REQUIRED)
     _require_same_action(action, kind, params)
-    if action.status == ActionStatus.EXECUTED:
+    refused = action.status == ActionStatus.FAILED and action.error is not None
+    if refused or action.status == ActionStatus.EXECUTED:
         return await _replay(session, kind, action, params)
     if action.status in (ActionStatus.PENDING_APPROVAL, ActionStatus.BLOCKED):
         raise ToolError(NOT_CLEARED)
@@ -217,12 +219,12 @@ async def _execute[P: ActionInput, R: ActionResultOut, T](
     if not _cleared_for_auto(action, auto_cap_paise):
         raise ToolError(NOT_CLEARED)
 
-    stale = await _refund_count_changed(session, action, params.customer_id, now=now)
-    if stale is not None:
-        return await _stop(session, kind, action, params, ActionStatus.FAILED, None, stale)
-
+    # The rules first: a refund or reship of this very order also changes the count, and the
+    # person who gets the ticket needs the real reason.
     target = await kind.load(session, params, lock=True)
     error = await kind.violation(session, target, params)
+    if error is None:
+        error = await _refund_count_changed(session, action, params.customer_id, now=now)
     if error is None and not await kind.auto_rule_met(session, target, params):
         error = kind.auto_no_longer_allowed
     if error is not None or target is None:
@@ -255,8 +257,10 @@ async def _stop[P: ActionInput, R: ActionResultOut, T](
     target: T | None,
     error: str | None,
 ) -> R:
-    """End an action that may not run any more: nothing changes but its status."""
+    """End an action that may not run any more. Only its audit row changes; the reason is kept
+    for a caller that never got this answer."""
     action.status = status.value
+    action.error = error
     result = kind.result(params, action.id, status, target, error)
     await session.commit()
     return result
@@ -280,7 +284,7 @@ async def execute_approved_action(
     if action.status in (ActionStatus.FAILED, ActionStatus.BLOCKED):
         status = ActionStatus(action.status)
         failed = status == ActionStatus.FAILED
-        error = kind.failed_at_execution if failed else BLOCKED_AT_APPROVAL
+        error = action.error or (kind.failed_at_execution if failed else BLOCKED_AT_APPROVAL)
         result: ActionResultOut = kind.result(params, action.id, status, None, error)
         await session.commit()
         return result.model_copy(update={"replayed": True})
@@ -356,16 +360,16 @@ async def _rescore(
             )
         )
     ).one()
-    recent = await count_recent_refunds(session, params.customer_id, now=now)
+    recent = await count_recent_refunds_and_reships(session, params.customer_id, now=now)
     assessment = assess(
         RiskInput(
             action=kind.tool,
             amount_paise=kind.amount_paise(target, params),
-            refunds_last_30_days=recent,
+            refunds_and_reships_last_30_days=recent,
             plan=CustomerPlan(customer.plan),
             lifetime_value_paise=customer.lifetime_value_paise,
             previously_refunded_paise=kind.previously_refunded_paise(target),
-            confirmed_duplicate=await kind.auto_rule_met(session, target, params),
+            auto_rule_met=await kind.auto_rule_met(session, target, params),
         ),
         auto_cap_paise=auto_cap_paise,
     )
@@ -454,11 +458,11 @@ async def _refund_count_changed(
 ) -> str | None:
     """For automatic execution, under lock_customer: is the score based on current facts?
 
-    REFUND_COUNT_CHANGED when the customer now has more recent refunds than the action was
+    REFUND_COUNT_CHANGED when the customer now has more recent refunds and reships than it was
     scored with (or no scored count is stored), else None.
     """
     scored = (action.risk_breakdown or {}).get(_SCORED_COUNT_KEY)
-    current = await count_recent_refunds(session, customer_id, now=now)
+    current = await count_recent_refunds_and_reships(session, customer_id, now=now)
     if not isinstance(scored, int) or current > scored:
         return REFUND_COUNT_CHANGED
     return None
@@ -499,7 +503,7 @@ async def record_risk(
             raise ToolError(kind.auto_not_allowed)
     breakdown = params.risk_breakdown.model_dump(mode="json") | {
         "route": params.route,
-        _SCORED_COUNT_KEY: params.refunds_last_30_days,
+        _SCORED_COUNT_KEY: params.refunds_and_reships_last_30_days,
     }
     result = RecordRiskOut(
         action_id=action.id,
@@ -547,7 +551,8 @@ async def _replay[P: ActionInput, R: ActionResultOut, T](
         return await _executed_replay(session, kind, action, params)
     stored = dict(action.dry_run_result or {})
     if status == ActionStatus.FAILED and stored.get("ok"):
-        stored |= {"ok": False, "error": kind.failed_at_execution, "refundable_after_paise": None}
+        error = action.error or kind.failed_at_execution
+        stored |= {"ok": False, "error": error, "refundable_after_paise": None}
     stored |= {"status": status, "action_id": action.id, "replayed": True}
     result = kind.result_model.model_validate(stored | {"dry_run": params.dry_run})
     await session.commit()  # releases the row lock taken by _execute

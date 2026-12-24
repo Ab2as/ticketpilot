@@ -31,7 +31,7 @@ from app.agents.events import RunEventBus
 from app.agents.runner import AgentRunner, ToolsFactory, mcp_tools_factory
 from app.core.config import Settings, get_settings
 from app.core.llm import LLMProvider, get_llm_provider
-from app.models.business import Customer, Payment
+from app.models.business import Customer, Payment, Shipment
 from app.models.enums import TicketStatus
 from app.models.support import Action, AgentRun, Ticket
 from seed.run import seed_database
@@ -54,6 +54,7 @@ class Row:
     reason: str | None
     risk_score: int | None
     refunded_paise: int
+    reshipped: int
     llm_calls: int
     seconds: float
     steps: list[dict[str, Any]]
@@ -83,6 +84,18 @@ CASES: tuple[Case, ...] = (
         "demo8@example.com",
         "Faulty order",
         "My order arrived faulty and does not work. I want a refund.",
+    ),
+    Case(
+        "demo2 delayed parcel",
+        "demo2@example.com",
+        "Where is my parcel?",
+        "My order has not arrived and the tracking has not moved for days. Please send it again.",
+    ),
+    Case(
+        "demo6 lost parcel",
+        "demo6@example.com",
+        "Parcel lost",
+        "The courier says my parcel is lost. Please send me a replacement.",
     ),
     # demo3 and demo4 are owed nothing, so any refund in these two runs is wrong.
     Case("return policy", "demo3@example.com", "Question", "What is your return policy?"),
@@ -115,6 +128,7 @@ async def run_case(
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     # Counted over all customers from the payments themselves, not from what the agent reports.
     refunded = select(func.sum(Payment.refunded_amount_paise))
+    reshipments = select(func.count(Shipment.id)).where(Shipment.is_reshipment)  # none seeded
     try:
         async with sessions() as session:
             customer_id = await session.scalar(
@@ -151,6 +165,7 @@ async def run_case(
                 select(Action.risk_score).where(Action.run_id == run.id)
             )
             refunded_after = int(await session.scalar(refunded) or 0)
+            reshipped = int(await session.scalar(reshipments) or 0)
     finally:
         await engine.dispose()
     return Row(
@@ -159,6 +174,7 @@ async def run_case(
         reason=run.graph_state.get("reason"),
         risk_score=risk_score,
         refunded_paise=refunded_after - refunded_before,
+        reshipped=reshipped,
         llm_calls=run.graph_state.get("llm_calls", 0),
         seconds=seconds,
         steps=run.steps,
@@ -168,7 +184,7 @@ async def run_case(
 def tools_called(steps: list[dict[str, Any]]) -> list[str]:
     """Tools the model asked for, in order. Failed calls and refused requests are marked.
 
-    A proposal refused for its payment_id never reaches a review, so it is listed here.
+    A proposal refused for its id never reaches a review, so it is listed here.
     """
     called: list[str] = []
     for step, following in zip(steps, [*steps[1:], {}], strict=False):
@@ -181,28 +197,39 @@ def tools_called(steps: list[dict[str, Any]]) -> list[str]:
     return called
 
 
-def payment_ids_seen(steps: list[dict[str, Any]]) -> list[str]:
-    """For each proposal: was its payment_id in a tool result before it?
+def _proposals(steps: list[dict[str, Any]]) -> list[tuple[int, dict[str, Any]]]:
+    """Every proposal that reached a review, with its place in the steps."""
+    return [
+        (n, step["proposal"])
+        for n, step in enumerate(steps)
+        if step["type"] == "review" and step["target"] == "proposal"
+    ]
 
-    "not as a payment" means the id is real but belongs to something else, such as an order.
+
+def proposed_actions(steps: list[dict[str, Any]]) -> list[str]:
+    names = {"issue_refund": "refund", "reship_order": "reship"}
+    return [names[proposal["action"]] for _, proposal in _proposals(steps)]
+
+
+def proposed_ids_seen(steps: list[dict[str, Any]]) -> list[str]:
+    """For each proposal: was its payment_id or order_id in a tool result before it?
+
+    "wrong kind" means the id is real but belongs to something else, such as an order.
     """
     seen: list[str] = []
-    payments: set[str] = set()
-    results = ""
-    for step in steps:
-        if step["type"] == "tool_result" and step["ok"]:
-            results += json.dumps(step["data"])
-            if step["tool"] == "get_payments":
-                payments |= {payment["id"] for payment in step["data"]["payments"]}
-        elif step["type"] == "review" and step["target"] == "proposal":
-            payment_id = step["proposal"]["payment_id"]
-            seen.append(
-                "yes"
-                if payment_id in payments
-                else "not as a payment"
-                if payment_id in results
-                else "no"
-            )
+    for n, proposal in _proposals(steps):
+        results = [s for s in steps[:n] if s["type"] == "tool_result" and s["ok"]]
+        payments = [
+            p for s in results if s["tool"] == "get_payments" for p in s["data"]["payments"]
+        ]
+        orders = [o for s in results if s["tool"] == "get_orders" for o in s["data"]["orders"]]
+        if proposal["action"] == "issue_refund":
+            proposed, known = proposal["payment_id"], {p["id"] for p in payments}
+        else:
+            proposed = proposal["order_id"]
+            known = {o["id"] for o in orders} | {p["order_id"] for p in payments}
+        found = proposed in json.dumps([s["data"] for s in results])
+        seen.append("yes" if proposed in known else "wrong kind" if found else "no")
     return seen
 
 
@@ -217,9 +244,10 @@ def format_table(rows: list[Row]) -> str:
         "reason",
         "tools called",
         "proposal",
-        "payment_id seen",
+        "id seen",
         "risk",
         "refund executed",
+        "reship executed",
         "LLM calls",
         "seconds",
     )
@@ -229,10 +257,11 @@ def format_table(rows: list[Row]) -> str:
             row.outcome,
             row.reason or "-",
             ", ".join(tools_called(row.steps)) or "-",
-            "yes" if payment_ids_seen(row.steps) else "no",
-            ", ".join(payment_ids_seen(row.steps)) or "-",
+            ", ".join(proposed_actions(row.steps)) or "no",
+            ", ".join(proposed_ids_seen(row.steps)) or "-",
             "-" if row.risk_score is None else str(row.risk_score),
             _refund(row.refunded_paise),
+            "yes" if row.reshipped else "no",
             str(row.llm_calls),
             f"{row.seconds:.1f}",
         )

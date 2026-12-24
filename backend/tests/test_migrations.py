@@ -279,6 +279,72 @@ def test_0006_lets_the_writer_read_only_rescore_and_decision_columns(
     assert _run_sync(empty_database_url, _writer_columns) == set()
 
 
+def _shipment_rights(conn: Connection) -> set[tuple[str, str]]:
+    """(privilege, column) pairs the MCP writer role has on shipments, plus table DELETE."""
+    rights = conn.execute(
+        text(
+            "SELECT p, column_name FROM information_schema.columns, "
+            "unnest(ARRAY['SELECT', 'INSERT', 'UPDATE']) p WHERE table_name = 'shipments' "
+            "AND has_column_privilege('tp_mcp_writer', 'shipments', column_name, p)"
+        )
+    )
+    found = {(privilege, column) for privilege, column in rights}
+    if conn.execute(
+        text("SELECT has_table_privilege('tp_mcp_writer', 'shipments', 'DELETE, TRUNCATE')")
+    ).scalar_one():
+        found.add(("DELETE", "*"))
+    return found
+
+
+def _insert_shipments(conn: Connection) -> None:
+    """An order with its lost shipment and an undone (cancelled) reshipment."""
+    order_id = conn.execute(
+        text(
+            "WITH c AS (INSERT INTO customers (name, email, plan, lifetime_value_paise) "
+            "VALUES ('T', 't@example.com', 'basic', 0) RETURNING id) "
+            "INSERT INTO orders (customer_id, items, amount_paise, status) "
+            "SELECT id, '[]', 100, 'shipped' FROM c RETURNING id"
+        )
+    ).scalar_one()
+    conn.execute(
+        text(
+            "INSERT INTO shipments (order_id, carrier, status, is_reshipment) "
+            "VALUES (:o, 'x', 'lost', false), (:o, 'x', 'cancelled', true)"
+        ),
+        {"o": order_id},
+    )
+    conn.commit()
+
+
+def test_0007_adds_reshipments_with_minimal_writer_grants_and_rolls_back(
+    empty_database_url: str,
+) -> None:
+    cfg = _alembic_config(empty_database_url)
+    command.upgrade(cfg, "0006")
+    assert _run_sync(empty_database_url, _shipment_rights) == set()
+
+    command.upgrade(cfg, "0007")
+    columns = {
+        "id", "order_id", "carrier", "status", "last_event_at", "created_at", "is_reshipment",
+    }  # fmt: skip
+    assert _run_sync(empty_database_url, _shipment_rights) == {
+        *(("SELECT", column) for column in columns),
+        *(("INSERT", column) for column in columns - {"last_event_at"}),
+        ("UPDATE", "status"),
+    }
+    assert _run_sync(empty_database_url, _action_columns)["error"]["nullable"] is True
+    _run_sync(empty_database_url, _insert_shipments)
+
+    command.downgrade(cfg, "0006")
+    assert _run_sync(empty_database_url, _shipment_rights) == set()
+    statuses = _run_sync(
+        empty_database_url,
+        lambda conn: conn.execute(text("SELECT status FROM shipments")).scalars().all(),
+    )
+    assert statuses == ["lost"]
+    assert "error" not in _run_sync(empty_database_url, _action_columns)
+
+
 def test_negative_order_amount_is_rejected(empty_database_url: str) -> None:
     command.upgrade(_alembic_config(empty_database_url), "head")
 

@@ -1,7 +1,7 @@
 """What every kind of action has in common, and what each kind must say for itself.
 
 actions.py runs the same steps for every action: dry run, risk score, execution, approval, undo.
-An ActionKind (refunds.py) only holds the rules of one tool and the change it makes.
+An ActionKind (refunds.py, reships.py) only holds the rules of one tool and the change it makes.
 """
 
 import uuid
@@ -9,11 +9,12 @@ from abc import ABC, abstractmethod
 from datetime import datetime
 from typing import Annotated, Any, ClassVar
 
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import BaseModel, Field, StringConstraints, computed_field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.enums import ActionStatus
 from app.models.support import Action
+from app.safety.handover import HandoverReason, handover_reason_for
 from app.safety.risk import RiskAction
 from ticketpilot_mcp.schemas import _Input
 
@@ -44,6 +45,11 @@ class ActionResultOut(BaseModel):
     action_id: uuid.UUID
     status: ActionStatus
     error: str | None = None
+
+    @computed_field(description="Set when this refusal must go to a person.")  # type: ignore[prop-decorator]
+    @property
+    def handover_reason(self) -> HandoverReason | None:
+        return handover_reason_for(self.error)
 
 
 class ActionKind[P: ActionInput, R: ActionResultOut, T](ABC):

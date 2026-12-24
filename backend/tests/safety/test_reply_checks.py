@@ -1,6 +1,6 @@
 import pytest
 
-from app.safety.reply_checks import claims_action
+from app.safety.reply_checks import claims_action, denies_eligibility
 
 
 @pytest.mark.parametrize(
@@ -36,3 +36,50 @@ def test_action_claims_and_promises_are_caught(text: str) -> None:
 )
 def test_findings_and_next_steps_are_allowed(text: str) -> None:
     assert not claims_action(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "You are not eligible for a refund.",
+        "Unfortunately you aren\u2019t eligible for a replacement.",
+        "Your order isn't eligible to be sent again.",
+        "This order is no longer eligible for a refund.",
+        "You are ineligible for a replacement.",
+        "Your order does not qualify for a refund.",
+        "You don't qualify for a replacement.",
+        "You are not entitled to a refund.",
+        "This order was already refunded, so it can't be sent again.",
+        "Your order cannot be reshipped.",
+        "We are unable to send a replacement for this order.",
+        "We can't refund this order.",
+        "You aren't currently eligible for a refund.",
+        "We won't be able to refund this order.",
+        "Unfortunately, it is not eligible for a refund.",
+        "The payment isn't eligible for a refund.",
+        "A refund is not possible for this order.",
+        "We do not offer refunds for this order.",
+    ],
+)
+def test_telling_the_customer_they_are_not_eligible_is_caught(text: str) -> None:
+    assert denies_eligibility(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "A teammate will review whether a replacement can be sent.",
+        "Your parcel is delayed; the last update was on Monday.",
+        "I can see one charge of \u20b9499 on this order.",
+        "Opened items are not eligible for return under our policy.",
+        "I could not find a second charge on your order.",
+        "I cannot see a tracking update for your order yet.",
+        "I cannot process a refund myself, but a teammate will review your request.",
+        "Under this policy, opened items are not eligible for return.",
+        "We cannot refund opened items.",
+        "We can't see a refund on your order.",
+        "We do not have a refund recorded for this order.",
+    ],
+)
+def test_facts_and_general_policy_are_not_a_denial(text: str) -> None:
+    assert not denies_eligibility(text)

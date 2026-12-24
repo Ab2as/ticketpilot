@@ -30,10 +30,11 @@ from test_refunds import (
     _record_risk,
     _refund,
 )
+from test_reships import OrderCase, _call, _order, _score, _set_shipment, _shipments
 
 from app.agents.approvals import ApprovalService
 from app.agents.mcp_client import McpToolClient, ToolClient, ToolResult, ToolUnavailableError
-from app.agents.replies import NEEDS_HUMAN_REPLY, refund_reply
+from app.agents.replies import NEEDS_HUMAN_REPLY, refund_reply, reship_reply
 from app.api.admin_actions import get_approval_service
 from app.core.config import Settings
 from app.main import app as api_app
@@ -41,6 +42,7 @@ from app.models.business import Customer, Payment
 from app.models.support import Action, AgentRun, Approval, Ticket
 from seed.data import ANCHOR
 from tests.db import migrate, seed, temporary_database
+from ticketpilot_mcp import reships
 
 pytestmark = pytest.mark.anyio
 
@@ -666,3 +668,137 @@ async def test_reviewer_is_documented_as_unverified() -> None:
 
     for name in ("ApproveIn", "RejectIn", "UndoIn"):
         assert "not verified" in schemas[name]["properties"]["reviewer"]["description"].lower()
+
+
+# --- reships ---------------------------------------------------------------------------------
+
+
+async def _held_reship(owner: Sessions, writer: Sessions) -> tuple[Held, OrderCase]:
+    """A delayed order whose reship waits for a decision, its run ended, on its own ticket."""
+    case = await _order(owner, "delayed")
+    async with owner() as session:
+        run = await session.get_one(AgentRun, case.run_id)
+        run.graph_state = {"outcome": "awaiting_approval"}
+        ticket_id = run.ticket_id
+        await session.commit()
+    assert (await _call(writer, case, dry_run=True)).ok
+    await _score(writer, case, route="approval")
+    [action] = await _actions_for(owner, case.key)
+    payment = PaymentCase(case.customer_id, case.payment_id, 1000, case.run_id)
+    return Held(payment, action.id, ticket_id), case
+
+
+async def test_a_held_reship_is_listed_approved_and_undone(
+    admin: httpx.AsyncClient, owner: Sessions, writer: Sessions
+) -> None:
+    held, case = await _held_reship(owner, writer)
+    assert await _listed(admin, held) == ["pending_approval"]
+
+    approved = await _post(admin, held, "approve")
+
+    stored = await _stored(owner, held)
+    assert approved.status_code == 200 and approved.json()["status"] == "executed"
+    assert approved.json()["amount_paise"] == 1000
+    assert approved.json()["customer_reply"] == reship_reply()
+    assert stored.ticket.status == "resolved"
+    assert stored.payment.refunded_amount_paise == 0
+    assert len(await _shipments(owner, case)) == 2
+    assert await _listed(admin, held) == []
+
+    undone, again = await _post(admin, held, "undo"), await _post(admin, held, "undo")
+
+    stored = await _stored(owner, held)
+    assert undone.status_code == again.status_code == 200
+    assert undone.json()["status"] == "undone"
+    assert stored.ticket.status == "escalated"
+    assert stored.run.graph_state["reason"] == "reship_undone"
+    assert stored.run.graph_state["draft_reply"] == NEEDS_HUMAN_REPLY
+    assert [s.status for s in await _shipments(owner, case)] == ["delayed", "cancelled"]
+    assert await _listed(admin, held) == []
+
+
+async def test_a_reship_that_has_left_cannot_be_undone(
+    admin: httpx.AsyncClient, owner: Sessions, writer: Sessions
+) -> None:
+    held, case = await _held_reship(owner, writer)
+    await _post(admin, held, "approve")
+    await _set_shipment(owner, case, "in_transit", reship=True)
+
+    response = await _post(admin, held, "undo")
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == reships.ALREADY_ON_ITS_WAY
+    assert (await _stored(owner, held)).ticket.status == "resolved"
+
+
+async def test_a_reship_cannot_be_approved_with_an_amount(
+    admin: httpx.AsyncClient, owner: Sessions, writer: Sessions
+) -> None:
+    held, case = await _held_reship(owner, writer)
+
+    response = await _post(admin, held, "approve", amount_paise=1)
+
+    assert response.status_code == 422
+    assert "Only a refund" in response.json()["detail"]
+    assert (await _stored(owner, held)).action.status == "pending_approval"
+    assert len(await _shipments(owner, case)) == 1
+
+
+async def test_a_rejected_reship_sends_nothing(
+    admin: httpx.AsyncClient, owner: Sessions, writer: Sessions
+) -> None:
+    held, case = await _held_reship(owner, writer)
+
+    response = await _post(admin, held, "reject")
+
+    assert response.status_code == 200
+    assert (await _stored(owner, held)).ticket.status == "escalated"
+    assert len(await _shipments(owner, case)) == 1
+
+
+async def test_an_approval_refused_by_the_refund_reship_rule_says_why(
+    admin: httpx.AsyncClient, owner: Sessions, writer: Sessions
+) -> None:
+    """The refund happened while the reship was waiting for a decision."""
+    held, case = await _held_reship(owner, writer)
+    async with owner() as session:
+        await session.execute(
+            update(Payment)
+            .where(Payment.id == case.payment_id)
+            .values(refunded_amount_paise=1000, refunded_at=ANCHOR, status="refunded")
+        )
+        await session.commit()
+
+    response = await _post(admin, held, "approve")
+
+    stored = await _stored(owner, held)
+    assert response.status_code == 409 and reships.ORDER_REFUNDED in response.json()["detail"]
+    assert stored.action.status == "failed" and stored.ticket.status == "escalated"
+    assert stored.run.graph_state["reason"] == "order_already_refunded"
+    assert stored.run.graph_state["draft_reply"] == NEEDS_HUMAN_REPLY  # nothing about eligibility
+    assert len(await _shipments(owner, case)) == 1
+    assert await _listed(admin, held) == []
+    assert (await _post(admin, held, "approve")).status_code == 409
+
+
+async def test_a_refusal_whose_answer_was_lost_keeps_its_reason(
+    admin: httpx.AsyncClient, owner: Sessions, writer: Sessions, mcp: Mcp
+) -> None:
+    """Every answer was lost; the reason comes from the audit row."""
+    held, case = await _held_reship(owner, writer)
+    async with owner() as session:
+        await session.execute(
+            update(Payment)
+            .where(Payment.id == case.payment_id)
+            .values(refunded_amount_paise=1000, refunded_at=ANCHOR, status="refunded")
+        )
+        await session.commit()
+    mcp.lose_reply = True
+
+    responses = [await _post(admin, held, "approve") for _ in range(2)]
+
+    for response in responses:
+        assert response.status_code == 409
+        assert reships.ORDER_REFUNDED in response.json()["detail"]
+    stored = await _stored(owner, held)
+    assert stored.run.graph_state["reason"] == "order_already_refunded"

@@ -96,6 +96,8 @@ class Action(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
     executed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     undone_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     undo_payload: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    # Why it was refused after its dry run (a refused dry run is in dry_run_result).
+    error: Mapped[str | None] = mapped_column(Text)
 
 
 class Approval(UUIDPrimaryKeyMixin, Base):

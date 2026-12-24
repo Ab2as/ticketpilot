@@ -186,7 +186,9 @@ async def _record_risk(
     """refunds: the 30-day count the score used; by default the true count right now."""
     async with writer() as session:
         if refunds is None:
-            refunds = await repository.count_recent_refunds(session, params.customer_id, now=ANCHOR)
+            refunds = await repository.count_recent_refunds_and_reships(
+                session, params.customer_id, now=ANCHOR
+            )
         fields: dict[str, Any] = {
             "customer_id": params.customer_id,
             "run_id": params.run_id,
@@ -194,7 +196,7 @@ async def _record_risk(
             "risk_score": score,
             "risk_breakdown": {"factors": [{"factor": "amount", "points": score}]},
             "route": route,
-            "refunds_last_30_days": refunds,
+            "refunds_and_reships_last_30_days": refunds,
         }
         return await actions.record_risk(
             session, RecordRiskInput(**(fields | overrides)), auto_cap_paise=cap
@@ -210,7 +212,7 @@ async def _cleared(writer: Sessions, params: IssueRefundInput) -> RefundResultOu
 
 async def _recent(writer: Sessions, customer_id: uuid.UUID) -> int:
     async with writer() as session:
-        return await repository.count_recent_refunds(session, customer_id, now=ANCHOR)
+        return await repository.count_recent_refunds_and_reships(session, customer_id, now=ANCHOR)
 
 
 async def _payment(owner: Sessions, payment_id: uuid.UUID) -> Payment:
@@ -460,7 +462,7 @@ async def test_record_risk_stores_score_and_breakdown(
         "factors": [{"factor": "amount", "points": 20, "detail": ""}],
         "route_reasons": [],
         "route": "auto",
-        "scored_refunds_last_30_days": await _recent(writer, case.customer_id),
+        "scored_refunds_and_reships_last_30_days": await _recent(writer, case.customer_id),
     }
     assert (await _payment(owner, case.payment_id)).refunded_amount_paise == 0
 
@@ -762,7 +764,9 @@ async def test_recount_uses_the_same_count_as_get_customer(
     writer: Sessions, demo_many_refunds: uuid.UUID
 ) -> None:
     async with writer() as session:
-        count = await repository.count_recent_refunds(session, demo_many_refunds, now=ANCHOR)
+        count = await repository.count_recent_refunds_and_reships(
+            session, demo_many_refunds, now=ANCHOR
+        )
 
     assert count == 5
 
@@ -783,7 +787,7 @@ def _risk_input(**overrides: Any) -> RecordRiskInput:
         "risk_score": 20,
         "risk_breakdown": {"factors": [{"factor": "amount", "points": 5, "detail": "x"}]},
         "route": "auto",
-        "refunds_last_30_days": 0,
+        "refunds_and_reships_last_30_days": 0,
     }
     return RecordRiskInput(**(fields | overrides))
 
@@ -818,7 +822,7 @@ def test_record_risk_needs_the_scored_refund_count() -> None:
             route="auto",
         )
     with pytest.raises(ValidationError):
-        _risk_input(refunds_last_30_days=-1)
+        _risk_input(refunds_and_reships_last_30_days=-1)
 
 
 def test_record_risk_accepts_the_graphs_full_breakdown() -> None:

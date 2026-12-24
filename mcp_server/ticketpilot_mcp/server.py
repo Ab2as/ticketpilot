@@ -1,4 +1,4 @@
-"""The TicketPilot MCP server: 5 read tools and 4 write tools over the fake business backend.
+"""The TicketPilot MCP server: 5 read tools and 5 write tools over the fake business backend.
 
 Run it with `ticketpilot-mcp` (streamable HTTP on MCP_HOST:MCP_PORT, path /mcp). Every
 request needs `Authorization: Bearer <MCP_AUTH_TOKEN>`.
@@ -6,10 +6,10 @@ request needs `Authorization: Bearer <MCP_AUTH_TOKEN>`.
 Every tool is scoped to the customer_id it is given. The server cannot know who owns the
 ticket, so the agent graph must fill customer_id from the ticket, never from LLM output.
 
-The LLM can propose an action but never call a write tool: issue_refund and record_risk are for
-the agent graph, execute_approved_action and undo_action for the admin API. The last two take
-only the action's key and read the customer, amount and decision from the database. Their
-logic starts in ticketpilot_mcp/actions.py.
+The LLM can propose an action but never call a write tool: issue_refund, reship_order and
+record_risk are for the agent graph, execute_approved_action and undo_action for the admin API.
+The last two take only the action's key and read the customer, amount and decision from the
+database. Their logic starts in ticketpilot_mcp/actions.py.
 """
 
 import json
@@ -46,6 +46,7 @@ from ticketpilot_mcp.db import create_read_only_engine, create_write_engine
 from ticketpilot_mcp.kb_search import FullTextKbSearcher, KbSearcher
 from ticketpilot_mcp.kinds import ActionResultOut, IdempotencyKey, Reason
 from ticketpilot_mcp.refunds import REFUND, AmountPaise, IssueRefundInput, RefundResultOut
+from ticketpilot_mcp.reships import RESHIP, ReshipOrderInput, ReshipResultOut
 from ticketpilot_mcp.schemas import (
     CustomerId,
     CustomerOut,
@@ -104,7 +105,7 @@ def build_server(
     """clock gives "now" for time-window fields; main() passes the clock module's now().
 
     sessionmaker is read-only; write_sessionmaker is used by the write tools and nothing else.
-    auto_refund_cap_paise is the hard limit for refunds that run without approval.
+    auto_refund_cap_paise is the hard limit for refunds and reships that run without approval.
     """
     server: MCPServer = MCPServer(
         "ticketpilot",
@@ -190,6 +191,34 @@ def build_server(
                 )
 
     @server.tool(annotations=WRITE)
+    async def reship_order(
+        customer_id: CustomerId,
+        run_id: uuid.UUID,
+        idempotency_key: IdempotencyKey,
+        order_id: OrderId,
+        reason: Reason,
+        dry_run: bool,
+    ) -> ReshipResultOut:
+        """Send the items of a lost or delayed order again, once, at no cost to the customer.
+
+        Call with dry_run=true first; dry_run=false with the same idempotency_key then executes
+        it. Refused for any other shipment status and for an order that has a refund.
+        """
+        with _logged("reship_order"):
+            async with write_sessionmaker() as session:
+                params = ReshipOrderInput(
+                    customer_id=customer_id,
+                    run_id=run_id,
+                    idempotency_key=idempotency_key,
+                    order_id=order_id,
+                    reason=reason,
+                    dry_run=dry_run,
+                )
+                return await actions.run_action(
+                    session, RESHIP, params, now=clock(), auto_cap_paise=auto_refund_cap_paise
+                )
+
+    @server.tool(annotations=WRITE)
     async def record_risk(
         customer_id: CustomerId,
         run_id: uuid.UUID,
@@ -197,14 +226,14 @@ def build_server(
         risk_score: Annotated[int, Field(ge=0, le=100)],
         risk_breakdown: RiskBreakdownIn,
         route: RiskRoute,
-        refunds_last_30_days: Annotated[int, Field(ge=0)],
+        refunds_and_reships_last_30_days: Annotated[int, Field(ge=0)],
     ) -> RecordRiskOut:
         """Store the risk score and route of a proposed action (after its dry run).
 
         approval holds it as pending_approval, blocked as blocked; only auto, with a score
-        below the approval threshold and for a confirmed duplicate charge, lets
-        issue_refund(dry_run=false) execute it.
-        refunds_last_30_days is the count the score used; execution refuses if it grew.
+        below the approval threshold and for a confirmed duplicate charge or lost shipment, lets
+        the write tool execute it with dry_run=false.
+        refunds_and_reships_last_30_days is the count the score used; execution refuses if it grew.
         """
         with _logged("record_risk"):
             async with write_sessionmaker() as session:
@@ -215,7 +244,7 @@ def build_server(
                     risk_score=risk_score,
                     risk_breakdown=risk_breakdown,
                     route=route,
-                    refunds_last_30_days=refunds_last_30_days,
+                    refunds_and_reships_last_30_days=refunds_and_reships_last_30_days,
                 )
                 return await actions.record_risk(
                     session, params, auto_cap_paise=auto_refund_cap_paise

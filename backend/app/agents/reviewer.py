@@ -1,4 +1,4 @@
-"""The reviewer agent: checks a proposed refund or a draft reply before it goes any further.
+"""The reviewer agent: checks a proposed action or a draft reply before it goes any further.
 
 It can only make a run STRICTER. "approve" lets the run continue to the checks that would have
 run anyway (dry run, hard limits, risk score, human approval); the verdict is not an input to
@@ -16,7 +16,7 @@ from app.agents.llm_calls import (
     load_json_answer,
     response_schema_for,
 )
-from app.agents.prompts.reviewer import INVALID_REVIEW_FEEDBACK, SYSTEM_PROMPT, review_message
+from app.agents.prompts.reviewer import INVALID_REVIEW_FEEDBACK, review_message, system_prompt
 from app.core.config import Settings
 from app.core.llm import ChatMessage, LLMProvider
 
@@ -103,7 +103,7 @@ async def run_review(
 ) -> ReviewRun:
     """Review one proposal or reply. Never raises for LLM failures or bad output."""
     messages = [
-        ChatMessage(role="system", content=SYSTEM_PROMPT),
+        ChatMessage(role="system", content=system_prompt(proposed_action)),
         ChatMessage(
             role="user",
             content=review_message(

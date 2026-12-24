@@ -4,7 +4,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, model_validator
 
-from app.agents.actions import RefundProposal
+from app.agents.actions import PROPOSALS, Proposal
 from app.agents.llm_calls import load_json_answer
 from app.agents.tools import READ_TOOLS
 
@@ -15,7 +15,7 @@ class AgentDecision(BaseModel):
     tool: str | None = None
     args: dict[str, Any] = {}
     reply: str | None = None
-    proposal: RefundProposal | None = None
+    proposal: Proposal | None = None
 
     @model_validator(mode="after")
     def _has_payload(self) -> "AgentDecision":
@@ -45,10 +45,10 @@ def _answer(action: str, **payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _resolver_schema() -> dict[str, Any]:
-    """One shape per read tool, one for a proposal and one for a reply.
+    """One shape per read tool, one per kind of proposal and one for a reply.
 
     AgentDecision's own schema would let the model leave out the tool or the thought. Tools and
-    arguments come from READ_TOOLS and the proposal from RefundProposal, the same models that
+    arguments come from READ_TOOLS and the proposals from PROPOSALS, the same models that
     check the answer. Write tools are not in READ_TOOLS, so they are never offered as tools.
     """
     tools = [
@@ -58,7 +58,7 @@ def _resolver_schema() -> dict[str, Any]:
     return {
         "anyOf": [
             *tools,
-            _answer("propose", proposal=RefundProposal.model_json_schema()),
+            *(_answer("propose", proposal=p.model_json_schema()) for p in PROPOSALS),
             _answer("reply", reply={"type": "string", "minLength": 1}),
         ]
     }
