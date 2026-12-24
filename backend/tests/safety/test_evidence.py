@@ -66,3 +66,58 @@ def test_only_lost_and_delayed_are_shipment_problems(status: str | None) -> None
 )
 def test_other_or_unreadable_results_show_no_problem(steps: list[dict[str, Any]]) -> None:
     assert shows_shipment_problem(steps) is False
+
+
+def _order(order_id: str, shipment: str | None, **fields: Any) -> dict[str, Any]:
+    return {"id": order_id, "shipment_status": shipment, "fully_refunded": False, **fields}
+
+
+@pytest.mark.parametrize("status", ["lost", "delayed"])
+def test_a_fully_refunded_order_is_no_longer_a_problem(status: str) -> None:
+    refunded = _result("get_orders", {"orders": [_order("a", status, fully_refunded=True)]})
+    shipment = _result("get_shipment", {"order_id": "a", "status": status})
+    other = _result("get_shipment", {"order_id": "b", "status": status})
+
+    assert shows_shipment_problem([refunded, shipment]) is False
+    assert shows_shipment_problem([refunded, shipment, other]) is True
+
+
+@pytest.mark.parametrize("flag", [False, None, "yes"])
+def test_only_a_true_flag_settles_a_lost_order(flag: Any) -> None:
+    orders = {"orders": [_order("a", "lost", fully_refunded=flag)]}
+
+    assert shows_shipment_problem([_result("get_orders", orders)]) is True
+
+
+UNSHIPPED = _order("new", None, status="paid")
+OLD = _order("old", "in_transit", status="shipped")
+
+
+@pytest.mark.parametrize(
+    ("orders", "args", "enough"),
+    [
+        ([UNSHIPPED, OLD], {}, True),
+        ([{**UNSHIPPED, "status": "pending"}], {"limit": 5}, True),
+        # The list was cut off: an older order may be the lost one.
+        ([UNSHIPPED], {"limit": 1}, False),
+        ([UNSHIPPED, OLD], {"limit": 2}, False),
+        ([UNSHIPPED] * 10, {}, False),
+        ([{**UNSHIPPED, "status": "cancelled"}, OLD], {}, False),
+        ([OLD, UNSHIPPED], {}, False),
+        ([], {}, False),
+        ([{"id": "new", "status": "paid"}], {}, False),  # the field is missing, not empty
+        (None, {}, False),
+    ],
+)
+def test_the_newest_order_not_shipped_yet_is_delivery_evidence(
+    orders: Any, args: dict[str, Any], enough: bool
+) -> None:
+    steps = [
+        {"type": "tool_call", "tool": "get_orders", "args": args},
+        _result("get_orders", {"orders": orders}),
+    ]
+
+    missing = missing_evidence(TicketCategory.DELIVERY_ISSUE, steps)
+
+    assert missing == (None if enough else "get_shipment")
+    assert missing_evidence(TicketCategory.BILLING_ISSUE, steps) == "get_payments"

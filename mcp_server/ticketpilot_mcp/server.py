@@ -122,7 +122,8 @@ def build_server(
 
     @server.tool(annotations=READ_ONLY)
     async def get_orders(customer_id: CustomerId, limit: OrderLimit = 10) -> OrdersOut:
-        """The customer's most recent orders, newest first, with items and shipment status.
+        """The customer's most recent orders, newest first, with items, shipment status and
+        whether all the money paid was refunded.
 
         Money is in paise.
         """
@@ -234,8 +235,9 @@ def build_server(
         """Store the risk score and route of a proposed action (after its dry run).
 
         approval holds it as pending_approval, blocked as blocked; only auto, with a score
-        below the approval threshold and for a confirmed duplicate charge or lost shipment, lets
-        the write tool execute it with dry_run=false.
+        below the approval threshold and for a confirmed duplicate charge or a lost shipment of a
+        customer without another open or recent order, lets the write tool execute it with
+        dry_run=false.
         refunds_and_reships_last_30_days is the count the score used; execution refuses if it grew.
         """
         with _logged("record_risk"):
@@ -250,7 +252,7 @@ def build_server(
                     refunds_and_reships_last_30_days=refunds_and_reships_last_30_days,
                 )
                 return await actions.record_risk(
-                    session, params, auto_cap_paise=auto_refund_cap_paise
+                    session, params, now=clock(), auto_cap_paise=auto_refund_cap_paise
                 )
 
     @server.tool(annotations=WRITE)

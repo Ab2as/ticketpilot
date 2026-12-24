@@ -12,6 +12,7 @@ from mcp.client import Client
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from app.models.enums import OrderStatus, PaymentStatus, ShipmentStatus
+from app.safety.evidence import DEFAULT_ORDER_LIMIT
 from seed.data import ANCHOR, DemoCustomer, build_dataset
 from ticketpilot_mcp import repository
 from ticketpilot_mcp.schemas import GetCustomerInput
@@ -238,6 +239,14 @@ async def test_get_orders_gives_each_order_its_own_shipment_status(client: Clien
 
     assert seen == {order_id: by_order.get(order_id) for order_id in seen}
     assert seen[str(unshipped["id"])] is None
+
+
+async def test_get_orders_default_limit_matches_the_evidence_rule(
+    client: Client,
+) -> None:
+    [tool] = [t for t in (await client.list_tools()).tools if t.name == "get_orders"]
+
+    assert tool.input_schema["properties"]["limit"]["default"] == DEFAULT_ORDER_LIMIT
 
 
 async def test_get_orders_respects_limit(client: Client, demo: dict[str, DemoCustomer]) -> None:

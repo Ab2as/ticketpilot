@@ -14,9 +14,9 @@ The agent graph calls these per action, never on the LLM's request:
    and reships (_refund_count_changed), makes the change and marks the audit row "executed"
    with an undo payload.
 
-An action runs automatically only if its kind's auto_rule_met says our own data shows it is
-owed. The dry run reports it, record_risk refuses "auto" without it and the execution checks it
-again. A person can approve any other.
+An action runs automatically only if its kind's auto_facts are met: our own data shows it is
+owed, for the right order. The dry run reports it, record_risk refuses "auto" without it and
+the execution checks it again. A person can approve any other.
 
 Two more tools are called only by the admin API (backend/app/agents/approvals.py). They take
 the action's key and read everything else from the database, never from the caller:
@@ -149,12 +149,12 @@ async def run_action[P: ActionInput, R: ActionResultOut, T](
 ) -> R:
     """auto_cap_paise: the hard limit for actions that run without approval."""
     if params.dry_run:
-        return await _dry_run(session, kind, params)
+        return await _dry_run(session, kind, params, now)
     return await _execute(session, kind, params, now, auto_cap_paise)
 
 
 async def _dry_run[P: ActionInput, R: ActionResultOut, T](
-    session: AsyncSession, kind: ActionKind[P, R, T], params: P
+    session: AsyncSession, kind: ActionKind[P, R, T], params: P, now: datetime
 ) -> R:
     existing = await _find(session, params.idempotency_key)
     if existing is not None:
@@ -166,8 +166,8 @@ async def _dry_run[P: ActionInput, R: ActionResultOut, T](
     status = ActionStatus.PROPOSED if error is None else ActionStatus.FAILED
     result = kind.result(params, action_id, status, target, error)
     if error is None:
-        met = await kind.auto_rule_met(session, target, params)
-        result = kind.with_auto_rule(result, met)
+        facts = await kind.auto_facts(session, target, params, now=now)
+        result = kind.with_auto_facts(result, facts)
     stored_params = params.audit_params()
     if target is not None:
         stored_params["amount_paise"] = kind.amount_paise(target, params)
@@ -225,7 +225,7 @@ async def _execute[P: ActionInput, R: ActionResultOut, T](
     error = await kind.violation(session, target, params)
     if error is None:
         error = await _refund_count_changed(session, action, params.customer_id, now=now)
-    if error is None and not await kind.auto_rule_met(session, target, params):
+    if error is None and not (await kind.auto_facts(session, target, params, now=now)).met:
         error = kind.auto_no_longer_allowed
     if error is not None or target is None:
         return await _stop(session, kind, action, params, ActionStatus.FAILED, target, error)
@@ -361,6 +361,7 @@ async def _rescore(
         )
     ).one()
     recent = await count_recent_refunds_and_reships(session, params.customer_id, now=now)
+    facts = await kind.auto_facts(session, target, params, now=now)
     assessment = assess(
         RiskInput(
             action=kind.tool,
@@ -369,7 +370,8 @@ async def _rescore(
             plan=CustomerPlan(customer.plan),
             lifetime_value_paise=customer.lifetime_value_paise,
             previously_refunded_paise=kind.previously_refunded_paise(target),
-            auto_rule_met=await kind.auto_rule_met(session, target, params),
+            auto_rule_met=facts.owed,
+            has_other_orders=facts.has_other_orders,
             wants_money_back=False,  # only decides who may approve, and a person has
         ),
         auto_cap_paise=auto_cap_paise,
@@ -481,7 +483,7 @@ def _cleared_for_auto(action: Action, auto_cap_paise: int) -> bool:
 
 
 async def record_risk(
-    session: AsyncSession, params: RecordRiskInput, *, auto_cap_paise: int
+    session: AsyncSession, params: RecordRiskInput, *, now: datetime, auto_cap_paise: int
 ) -> RecordRiskOut:
     """Store the risk score and route on a proposed action. A retry with the same values is
     a replay; any other change to a scored action is refused."""
@@ -500,7 +502,7 @@ async def record_risk(
         kind = KINDS[action.tool]
         proposed = _stored_input(kind, action)
         target = await kind.load(session, proposed, lock=False)
-        if not await kind.auto_rule_met(session, target, proposed):
+        if not (await kind.auto_facts(session, target, proposed, now=now)).met:
             raise ToolError(kind.auto_not_allowed)
     breakdown = params.risk_breakdown.model_dump(mode="json") | {
         "route": params.route,

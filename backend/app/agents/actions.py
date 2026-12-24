@@ -95,6 +95,7 @@ class _RefundFacts(BaseModel):
 class _ReshipFacts(BaseModel):
     amount_paise: int = Field(gt=0)
     confirmed_lost: StrictBool
+    has_other_orders: StrictBool
 
 
 class _ExecutedRefund(BaseModel):
@@ -130,10 +131,11 @@ def risk_input(
     if isinstance(proposal, ReshipProposal):
         reship = _ReshipFacts.model_validate(dry_run)
         amount, refunded, owed = reship.amount_paise, 0, reship.confirmed_lost
+        has_other_orders = reship.has_other_orders
     else:
         refund = _RefundFacts.model_validate(dry_run)
         amount, refunded = proposal.amount_paise, refund.previously_refunded_paise
-        owed = refund.confirmed_duplicate
+        owed, has_other_orders = refund.confirmed_duplicate, False
     history = profile.refund_history
     return RiskInput(
         action=proposal.action,
@@ -144,6 +146,7 @@ def risk_input(
         lifetime_value_paise=profile.lifetime_value_paise,
         previously_refunded_paise=refunded,
         auto_rule_met=owed,
+        has_other_orders=has_other_orders,
         wants_money_back=wants_money_back,
     )
 

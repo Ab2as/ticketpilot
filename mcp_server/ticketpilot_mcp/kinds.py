@@ -6,6 +6,7 @@ An ActionKind (refunds.py, reships.py) only holds the rules of one tool and the 
 
 import uuid
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Annotated, Any, ClassVar
 
@@ -52,6 +53,20 @@ class ActionResultOut(BaseModel):
         return handover_reason_for(self.error)
 
 
+@dataclass(frozen=True)
+class AutoFacts:
+    """What decides whether an action may run without a person."""
+
+    # Our own data shows it is owed, and no person undid or rejected one for this order.
+    owed: bool
+    # The customer has another order they may mean instead.
+    has_other_orders: bool = False
+
+    @property
+    def met(self) -> bool:
+        return self.owed and not self.has_other_orders
+
+
 class ActionKind[P: ActionInput, R: ActionResultOut, T](ABC):
     """The rules and effects of one write tool. P: its input, R: its result, T: the row(s) it
     acts on. None as a target means "not found, or not this customer's"."""
@@ -74,8 +89,10 @@ class ActionKind[P: ActionInput, R: ActionResultOut, T](ABC):
         """The rule this action breaks right now, or None. Holds for people too."""
 
     @abstractmethod
-    async def auto_rule_met(self, session: AsyncSession, target: T | None, params: P) -> bool:
-        """Whether our own data shows the action is owed, so it may run without a person."""
+    async def auto_facts(
+        self, session: AsyncSession, target: T | None, params: P, *, now: datetime
+    ) -> AutoFacts:
+        """Read from our own data, never from the caller. now: the clock of the risk score."""
 
     @abstractmethod
     def amount_paise(self, target: T, params: P) -> int:
@@ -99,8 +116,8 @@ class ActionKind[P: ActionInput, R: ActionResultOut, T](ABC):
     ) -> R: ...
 
     @abstractmethod
-    def with_auto_rule(self, result: R, met: bool) -> R:
-        """The dry run's result, saying whether the automatic rule is met."""
+    def with_auto_facts(self, result: R, facts: AutoFacts) -> R:
+        """The dry run's result, saying what the automatic rule found."""
 
     @abstractmethod
     async def executed_result(self, session: AsyncSession, action: Action, params: P) -> R:

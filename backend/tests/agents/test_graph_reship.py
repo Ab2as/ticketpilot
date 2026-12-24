@@ -77,6 +77,7 @@ async def test_a_lost_order_is_dry_run_scored_and_reshipped() -> None:
     ("dry", "reasons"),
     [
         ({"confirmed_lost": False}, ["not_confirmed_lost"]),
+        ({"has_other_orders": True}, ["customer_has_other_orders"]),
         ({"amount_paise": CAP + 1}, ["above_auto_refund_cap"]),
     ],
 )
@@ -105,7 +106,9 @@ async def test_earlier_reships_count_like_refunds() -> None:
     assert result.outcome == "awaiting_approval"
 
 
-@pytest.mark.parametrize("dry", [{"confirmed_lost": None}, {"amount_paise": None}])
+@pytest.mark.parametrize(
+    "dry", [{"confirmed_lost": None}, {"has_other_orders": None}, {"amount_paise": None}]
+)
 async def test_a_dry_run_without_the_facts_goes_to_a_person(dry: dict[str, Any]) -> None:
     result = await _run(_reship_llm(), reship_tools(dry))
 

@@ -89,6 +89,10 @@ class OrderOut(BaseModel):
     shipment_status: ShipmentStatus | None = Field(
         description="Status of the order's latest shipment, null if it has none."
     )
+    fully_refunded: bool = Field(
+        description="Everything the customer paid for the order was returned. False after a "
+        "partial refund or when only a duplicate charge was returned."
+    )
 
 
 class OrdersOut(BaseModel):

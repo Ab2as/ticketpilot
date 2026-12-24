@@ -5,13 +5,17 @@ reship and undo takes that lock, so the answer cannot change before the commit.
 """
 
 import uuid
+from datetime import datetime
 
 from sqlalchemy import String, and_, cast, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.business import Payment, Shipment
-from app.models.enums import ActionStatus, ShipmentStatus
+from app.models.business import Order, Payment, Shipment
+from app.models.enums import ActionStatus, OrderStatus, ShipmentStatus
 from app.models.support import Action
+from ticketpilot_mcp.repository import REFUND_WINDOW
+
+_OPEN = (OrderStatus.PENDING.value, OrderStatus.PAID.value, OrderStatus.SHIPPED.value)
 
 
 async def has_active_reship(session: AsyncSession, order_id: uuid.UUID) -> bool:
@@ -58,6 +62,24 @@ async def person_refused(session: AsyncSession, order_id: uuid.UUID) -> bool:
                     Action.params["order_id"].astext == str(order_id),
                 ),
             ),
+        )
+        .limit(1)
+    )
+    return found is not None
+
+
+async def has_other_orders(session: AsyncSession, order: Order, *, now: datetime) -> bool:
+    """Whether the customer has another order that is still open or was placed recently.
+
+    Recent is the same window and clock as the refund history: no upper bound, so an order dated
+    after a pinned clock counts.
+    """
+    found = await session.scalar(
+        select(Order.id)
+        .where(
+            Order.customer_id == order.customer_id,
+            Order.id != order.id,
+            or_(Order.status.in_(_OPEN), Order.created_at >= now - REFUND_WINDOW),
         )
         .limit(1)
     )

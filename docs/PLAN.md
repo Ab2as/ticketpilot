@@ -277,6 +277,7 @@ The plan takes 6 weeks at about 10–12 hours a week alongside your job. Everyth
 - [ ] Customer portal with one-click sample tickets
 - [ ] Live agent view that renders streamed steps
 - [ ] Admin dashboard: approval queue, audit log with Undo, metrics
+  - The approval screen shows side by side: the ticket text, the item names in the proposed order, the customer's other open orders and every approval reason
 - [ ] Rate limiting per visitor and a daily spend cap
 
 **Week 5 — Evals, tracing, self-improvement**

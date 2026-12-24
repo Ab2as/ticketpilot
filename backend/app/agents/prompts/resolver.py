@@ -73,7 +73,7 @@ ELIGIBILITY_FEEDBACK = (
 
 _EVIDENCE_CALLS = {
     "get_shipment": "get_shipment for the order the ticket is about (its order_id comes from "
-    "get_orders)",
+    "get_orders; if the newest order has no shipment yet, get_orders with limit 50 is enough)",
     "get_payments": "get_payments",
     "search_kb": "search_kb with the customer's question",
 }

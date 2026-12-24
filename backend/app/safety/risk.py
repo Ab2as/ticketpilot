@@ -5,6 +5,7 @@ The triage category and anything the LLM says about its confidence are not input
 RiskInput has no field for them and rejects unknown fields.
 """
 
+from collections.abc import Sequence
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
@@ -32,6 +33,8 @@ class RiskInput(BaseModel):
     auto_rule_met: StrictBool
     # The ticket asks for money back (refund_request.py): then a reship needs a person.
     wants_money_back: StrictBool
+    # The customer has another open or recent order, so a reship may be of the wrong one.
+    has_other_orders: StrictBool
 
 
 class RiskFactor(BaseModel):
@@ -96,10 +99,10 @@ def route_action(
     auto_cap_paise: int,
     *,
     auto_rule_met: bool,
-    wants_money_back: bool,
+    hold_reasons: Sequence[str] = (),
 ) -> tuple[Route, list[str]]:
     """Blocked above BLOCK_ABOVE; approval from AUTO_BELOW, above the cap, when our data does
-    not show that the action is owed or for a reship when the customer wants money; else auto."""
+    not show that the action is owed or for any hold_reasons; else auto."""
     if score > cfg.BLOCK_ABOVE:
         return "blocked", ["score_above_block_threshold"]
     reasons: list[str] = []
@@ -109,9 +112,19 @@ def route_action(
         reasons.append("above_auto_refund_cap")
     if not auto_rule_met:
         reasons.append(cfg.AUTO_RULE_NOT_MET[action])
-    if wants_money_back and action == "reship_order":
-        reasons.append("customer_asked_for_money_back")
+    reasons += hold_reasons
     return ("approval", reasons) if reasons else ("auto", [])
+
+
+def _hold_reasons(risk: RiskInput) -> list[str]:
+    """What else puts a reship before a person."""
+    if risk.action != "reship_order":
+        return []
+    holds = {
+        "customer_asked_for_money_back": risk.wants_money_back,
+        "customer_has_other_orders": risk.has_other_orders,
+    }
+    return [reason for reason, applies in holds.items() if applies]
 
 
 def assess(risk: RiskInput, *, auto_cap_paise: int) -> RiskAssessment:
@@ -122,6 +135,6 @@ def assess(risk: RiskInput, *, auto_cap_paise: int) -> RiskAssessment:
         risk.amount_paise,
         auto_cap_paise,
         auto_rule_met=risk.auto_rule_met,
-        wants_money_back=risk.wants_money_back,
+        hold_reasons=_hold_reasons(risk),
     )
     return RiskAssessment(score=score, factors=factors, route=route, route_reasons=reasons)
