@@ -191,7 +191,9 @@ async def _replay(run: AgentRun) -> AsyncIterator[dict[str, Any]]:
         if step.get("type") == "reply" and step.get("text") != draft:
             continue
         yield step
-    yield {"type": "done", "run_id": str(run.id), **run.graph_state}
+    # The fields of a live "done" event (runner.py), never the whole graph_state.
+    shown = {key: run.graph_state.get(key) for key in ("outcome", "reason", "draft_reply")}
+    yield {"type": "done", "run_id": str(run.id), **shown}
 
 
 @router.get("/{ticket_id}/stream")
@@ -213,6 +215,8 @@ async def stream_ticket(
         if run is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "No agent run for this ticket")
         events = _replay(run)
+    # A stream lasts as long as the run; it must not keep a database connection that long.
+    await session.close()
 
     async def body() -> AsyncIterator[str]:
         async for event in events:

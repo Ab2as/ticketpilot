@@ -70,6 +70,9 @@ async def current_visitor(
     """The caller's session. One answer for a missing, unknown and expired one."""
     token = request.cookies.get(SESSION_COOKIE)
     session_id = await find_session(session, token) if token else None
+    # Gives the connection back: the session itself stays open until the response is sent, and
+    # approvals open one of their own. The next query simply takes a connection again.
+    await session.close()
     if session_id is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Start the demo first")
     return Visitor(session_id)

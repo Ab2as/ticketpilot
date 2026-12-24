@@ -1,5 +1,7 @@
 """A visitor sees and changes only their own copy. Someone else's id looks like no id at all."""
 
+import asyncio
+import json
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -9,18 +11,22 @@ from typing import Any
 import pytest
 from httpx import Response
 from sqlalchemy import func, select, update
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import AsyncAdaptedQueuePool
 
 from app.agents.approvals import ApprovalService
+from app.agents.events import RunEventBus
 from app.agents.mcp_client import ToolClient
 from app.api.admin_actions import get_approval_service
 from app.core.config import Settings
+from app.core.db import get_session
 from app.main import app
 from app.models.business import Customer
 from app.models.demo import DemoSession
 from app.models.support import Action, Approval, Ticket
 from seed.data import DEMO_CUSTOMERS
-from tests.api.conftest import DemoClient, NewVisitor, add_action, add_ticket
+from tests.agents.fakes import FakeLLM
+from tests.api.conftest import DemoClient, NewVisitor, add_action, add_ticket, make_runner
 
 Sessions = async_sessionmaker[AsyncSession]
 CUSTOMER = "duplicate_charge"
@@ -222,3 +228,93 @@ async def test_ticket_list_is_newest_first_and_limited(
         "ticket_id", "customer_id", "subject", "status", "category", "priority",
         "created_at", "resolved_at",
     }  # fmt: skip
+
+
+async def test_a_replayed_stream_ends_with_the_fields_of_a_live_one(
+    visitors: tuple[DemoClient, DemoClient], sessionmaker: Sessions
+) -> None:
+    client, _ = visitors
+    ticket_id, _ = await add_action(
+        sessionmaker,
+        client.customers[CUSTOMER],
+        graph_state={
+            "outcome": "replied", "reason": None, "draft_reply": "Hi",
+            "llm_calls": 3, "triage": {"internal": "SECRET"},
+        },
+    )  # fmt: skip
+
+    response = await client.get(f"/tickets/{ticket_id}/stream")
+
+    done = json.loads(response.text.strip().split("data: ")[-1])
+    assert set(done) == {"type", "run_id", "outcome", "reason", "draft_reply"}
+    assert (done["outcome"], done["draft_reply"]) == ("replied", "Hi")
+
+
+# --- database connections --------------------------------------------------------------------
+
+
+@pytest.fixture
+async def one_connection(api_db_url: str) -> AsyncIterator[Sessions]:
+    """A database pool that has a single connection to give."""
+    engine = create_async_engine(api_db_url, pool_size=1, max_overflow=0, pool_timeout=1)
+    yield async_sessionmaker(engine, expire_on_commit=False)
+    await engine.dispose()
+
+
+def _use_for_requests(sessions: Sessions) -> None:
+    async def session() -> AsyncIterator[AsyncSession]:
+        async with sessions() as opened:
+            yield opened
+
+    app.dependency_overrides[get_session] = session
+
+
+async def test_the_session_check_holds_no_connection_during_a_decision(
+    visitors: tuple[DemoClient, DemoClient], sessionmaker: Sessions, one_connection: Sessions
+) -> None:
+    """Otherwise as many decisions at once as the pool is large wait for each other."""
+    client, _ = visitors
+    _, action_id = await add_action(sessionmaker, client.customers[CUSTOMER])
+    _use_for_requests(one_connection)
+    app.dependency_overrides[get_approval_service] = lambda: ApprovalService(
+        sessionmaker=one_connection,
+        tools_factory=_no_mcp,
+        settings=Settings(database_url="postgresql+asyncpg://unused/unused"),
+    )
+
+    assert (await _use_id(client, "reject", action_id)).status_code == 200
+
+
+async def test_an_open_stream_holds_no_connection(
+    api: NewVisitor, sessionmaker: Sessions, one_connection: Sessions
+) -> None:
+    bus, following = RunEventBus(), asyncio.Event()
+
+    client = await api(make_runner(sessionmaker, FakeLLM([]), bus=bus))
+    ticket_id = await add_ticket(sessionmaker, client.customers[CUSTOMER])
+    _use_for_requests(one_connection)
+    real = bus.subscribe
+
+    def subscribe(some_id: uuid.UUID) -> Any:
+        events = real(some_id)
+        assert events is not None
+
+        async def follow() -> AsyncIterator[dict[str, Any]]:
+            following.set()
+            async for event in events:
+                yield event
+
+        return follow()
+
+    bus.subscribe = subscribe  # type: ignore[method-assign]
+    bus.open(ticket_id)
+    request = asyncio.create_task(client.get(f"/tickets/{ticket_id}/stream"))
+    async with asyncio.timeout(5):
+        await following.wait()
+
+    pool = one_connection.kw["bind"].pool
+    assert isinstance(pool, AsyncAdaptedQueuePool)
+    held = pool.checkedout()
+    await bus.close(ticket_id)
+    assert (await request).status_code == 200
+    assert held == 0
