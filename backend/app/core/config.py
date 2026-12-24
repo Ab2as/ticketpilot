@@ -98,6 +98,15 @@ class Settings(BaseSettings):
     # A running agent renews its slot; after a crash the slot is free again this much later.
     demo_run_slot_seconds: float = Field(default=120, gt=0)
 
+    # How often the API deletes expired visitors, and looks for runs that were cut off.
+    demo_cleanup_interval_seconds: float = Field(default=3600, gt=0)
+    demo_recovery_interval_seconds: float = Field(default=120, gt=0)
+
+    # What one request may send. The subject's column holds 300 characters.
+    max_request_body_bytes: int = Field(default=65_536, ge=1024)
+    ticket_subject_max_chars: int = Field(default=300, ge=1, le=300)
+    ticket_body_max_chars: int = Field(default=5000, ge=1)
+
     # Pages that may act for a visitor (app/demo/origin.py): exact origins, never "*". The default
     # suits a developer machine; the API does not start with ENV=demo or prod until this is set.
     allowed_origins: list[str] = ["http://localhost:5173", "http://localhost:8000"]
