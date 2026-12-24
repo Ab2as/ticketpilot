@@ -88,6 +88,11 @@ Every write tool takes a `dry_run` flag and an idempotency key, so retries never
 
 **Hard limits in code (never only in prompts):** a refund can't exceed the original payment, the same payment can't be refunded twice, auto-refunds are capped at ₹2,000, and tools can only read the ticket owner's data.
 
+**Known limits of the automatic reship:** a lost order that meets the other automatic rules is held for a person when the customer has another open order (pending, paid or shipped) or one placed in the last 30 days. In two cases it is still reshipped automatically, although the customer may mean the other order:
+
+- The other order is newer than the lost one, already delivered, and was placed more than 30 days ago.
+- The other order also has a lost or delayed shipment, but is marked delivered, returned or cancelled and was placed more than 30 days ago.
+
 **Self-improving loop:** when a reviewer edits or rejects an action, save the ticket, the agent's plan and the correct plan as a new eval case. Review new cases weekly, update prompts or tools, rerun evals, and record the new accuracy in eval\_runs.
 
 ## Tech stack
