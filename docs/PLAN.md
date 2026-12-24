@@ -157,6 +157,8 @@ CloudFront serves the React app from S3 and forwards `/api` requests to EC2, whi
 7. GitHub Actions: build images, push to GitHub Container Registry (free), then deploy to EC2 with SSM Run Command, so no SSH port is open.
 8. Back up Postgres nightly with `pg_dump` to S3.
 
+**Before the demo is public, `TRUSTED_PROXIES` must be set to CloudFront's origin-facing IP ranges.** The API sees CloudFront's IP on every request. Without this setting all visitors share the same limits per IP, so a few visitors block everybody. The security group must accept only those ranges, because whoever is listed is believed about the visitor's IP. `ALLOWED_ORIGINS` must be the public address of the page; with `ENV=demo` or `prod` the API does not start without it. After the deploy, check that two different networks are counted separately.
+
 **Keep the credits lasting:**
 
 | Do | Avoid |
@@ -279,14 +281,14 @@ The plan takes 6 weeks at about 10–12 hours a week alongside your job. Everyth
 
 **Week 4 — Frontend**
 
-- [x] Visitor sessions: `POST /demo/start` gives each visitor a private copy of the demo customers for 24 hours, and every ticket and action route reaches only that copy
-- [ ] CSRF protection for the visitor routes, before the API is public
-- [ ] Run `python -m app.demo.cleanup` on a schedule
+- [x] Visitor sessions: `POST /demo/start` gives each visitor a private copy of the demo customers for 4 hours, and every ticket and action route reaches only that copy
+- [x] CSRF protection for the visitor routes: requests that change something need an `Origin` from `ALLOWED_ORIGINS`
+- [x] Run the demo cleanup every hour, inside the API
 - [ ] Customer portal with one-click sample tickets
 - [ ] Live agent view that renders streamed steps
 - [ ] Admin dashboard: approval queue, audit log with Undo, metrics
   - The approval screen shows side by side: the ticket text, the item names in the proposed order, the customer's other open orders and every approval reason
-- [ ] Rate limiting per visitor and a daily spend cap
+- [x] Limits per visitor, per IP and per day (200 tickets), one agent run per visitor and two overall, five minutes per run
 
 **Week 5 — Evals, tracing, self-improvement**
 
