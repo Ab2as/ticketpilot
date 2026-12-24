@@ -30,6 +30,8 @@ class RiskInput(BaseModel):
     # The MCP server's own data shows the action is owed: a duplicate charge that still stands,
     # or a shipment the carrier lost. Decides the route, not the score.
     auto_rule_met: StrictBool
+    # The ticket asks for money back (refund_request.py): then a reship needs a person.
+    wants_money_back: StrictBool
 
 
 class RiskFactor(BaseModel):
@@ -88,10 +90,16 @@ def score_action(risk: RiskInput) -> tuple[int, list[RiskFactor]]:
 
 
 def route_action(
-    action: RiskAction, score: int, amount_paise: int, auto_cap_paise: int, *, auto_rule_met: bool
+    action: RiskAction,
+    score: int,
+    amount_paise: int,
+    auto_cap_paise: int,
+    *,
+    auto_rule_met: bool,
+    wants_money_back: bool,
 ) -> tuple[Route, list[str]]:
-    """Blocked above BLOCK_ABOVE; approval from AUTO_BELOW, above the cap or when our data does
-    not show that the action is owed; else auto."""
+    """Blocked above BLOCK_ABOVE; approval from AUTO_BELOW, above the cap, when our data does
+    not show that the action is owed or for a reship when the customer wants money; else auto."""
     if score > cfg.BLOCK_ABOVE:
         return "blocked", ["score_above_block_threshold"]
     reasons: list[str] = []
@@ -101,12 +109,19 @@ def route_action(
         reasons.append("above_auto_refund_cap")
     if not auto_rule_met:
         reasons.append(cfg.AUTO_RULE_NOT_MET[action])
+    if wants_money_back and action == "reship_order":
+        reasons.append("customer_asked_for_money_back")
     return ("approval", reasons) if reasons else ("auto", [])
 
 
 def assess(risk: RiskInput, *, auto_cap_paise: int) -> RiskAssessment:
     score, factors = score_action(risk)
     route, reasons = route_action(
-        risk.action, score, risk.amount_paise, auto_cap_paise, auto_rule_met=risk.auto_rule_met
+        risk.action,
+        score,
+        risk.amount_paise,
+        auto_cap_paise,
+        auto_rule_met=risk.auto_rule_met,
+        wants_money_back=risk.wants_money_back,
     )
     return RiskAssessment(score=score, factors=factors, route=route, route_reasons=reasons)

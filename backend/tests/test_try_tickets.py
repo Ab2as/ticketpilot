@@ -65,13 +65,25 @@ def test_accepts_a_local_setup() -> None:
     try_tickets.require_local(_settings())
 
 
-def test_cases_are_five_wordings_of_demo1_then_the_others() -> None:
+def test_cases_are_five_wordings_of_demo1_and_demo6_and_the_others() -> None:
     cases = try_tickets.CASES
-    assert len(cases) == 11
+    assert len(cases) == 15
     assert {c.email for c in cases[:5]} == {"demo1@example.com"}
     assert len({c.body for c in cases[:5]}) == 5
     assert [c.email for c in cases[5:7]] == ["demo5@example.com", "demo8@example.com"]
-    assert [c.email for c in cases[7:9]] == ["demo2@example.com", "demo6@example.com"]
+    assert cases[7].email == "demo2@example.com"
+    assert {c.email for c in cases[8:13]} == {"demo6@example.com"}
+    assert len({c.body for c in cases[8:13]}) == 5
+
+
+def test_only_selects_by_the_start_of_the_label() -> None:
+    chosen = try_tickets.select_cases(["demo1 wording 1", "return policy"])
+
+    assert [c.label for c in chosen] == ["demo1 wording 1", "return policy"]
+    assert try_tickets.select_cases(None) == try_tickets.CASES
+    assert try_tickets.parse_args(["--only", "demo6"]).only == ["demo6"]
+    with pytest.raises(SystemExit):
+        try_tickets.parse_args(["--only", "demo6", "--only", "nothing"])
 
 
 ORDER, PAYMENT = "aaaaaaaa-0000-4000-8000-000000000001", "bbbbbbbb-0000-4000-8000-000000000002"

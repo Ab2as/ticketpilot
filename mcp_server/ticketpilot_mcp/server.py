@@ -122,7 +122,10 @@ def build_server(
 
     @server.tool(annotations=READ_ONLY)
     async def get_orders(customer_id: CustomerId, limit: OrderLimit = 10) -> OrdersOut:
-        """The customer's most recent orders, newest first, with items. Money is in paise."""
+        """The customer's most recent orders, newest first, with items and shipment status.
+
+        Money is in paise.
+        """
         with _logged("get_orders"):
             async with sessionmaker() as session:
                 params = GetOrdersInput(customer_id=customer_id, limit=limit)

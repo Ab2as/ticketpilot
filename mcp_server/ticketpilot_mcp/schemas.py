@@ -85,6 +85,10 @@ class OrderOut(BaseModel):
     items: list[OrderItem]
     created_at: datetime
     shipped_at: datetime | None
+    # status stays "shipped" when the parcel is lost; this says what happened to it.
+    shipment_status: ShipmentStatus | None = Field(
+        description="Status of the order's latest shipment, null if it has none."
+    )
 
 
 class OrdersOut(BaseModel):

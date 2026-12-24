@@ -7,7 +7,7 @@ customer.
 
 Tools (all read-only, all scoped to this ticket's customer; never pass customer_id):
 - get_customer: {}  -> profile, plan, refund and reship history
-- get_orders: {"limit": 1-50}  -> recent orders with items
+- get_orders: {"limit": 1-50}  -> recent orders with items and shipment_status
 - get_payments: {"order_id": "<uuid, optional>", "limit": 1-100}  -> charges and refunds
 - get_shipment: {"order_id": "<uuid>"}  -> carrier status and last event
 - search_kb: {"query": "<text>", "k": 1-10}  -> help articles and past resolutions
@@ -68,6 +68,28 @@ ELIGIBILITY_FEEDBACK = (
     "Your reply told the customer that they are not eligible for a refund or a replacement. You "
     "do not decide that. Rewrite the reply: describe what you found and say that a teammate will "
     "look into it."
+)
+
+
+_EVIDENCE_CALLS = {
+    "get_shipment": "get_shipment for the order the ticket is about (its order_id comes from "
+    "get_orders)",
+    "get_payments": "get_payments",
+    "search_kb": "search_kb with the customer's question",
+}
+
+
+def evidence_feedback(tool: str) -> str:
+    return (
+        f"Your reply was not sent: it needs a successful {tool} result first. Call "
+        f"{_EVIDENCE_CALLS[tool]}, then answer from what it returns."
+    )
+
+
+SHIPMENT_PROBLEM_FEEDBACK = (
+    "Your reply was not sent: the tool results show a lost or delayed shipment. Do not only "
+    "reply. If that is the order the ticket is about, propose reship_order for it, or "
+    "issue_refund if the customer asked for their money back."
 )
 
 

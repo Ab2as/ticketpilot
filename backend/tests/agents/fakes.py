@@ -39,12 +39,15 @@ def propose_reship_step(order_id: str, reason: str = "Lost by the carrier", **ex
 
 
 def triage_step(
-    category: str = "delivery_issue",
+    category: str = "account_access",
     priority: str = "medium",
     needs_action: bool = False,
     **extra: Any,
 ) -> str:
-    """A triage answer. The graph's first LLM call is always triage."""
+    """A triage answer. The graph's first LLM call is always triage.
+
+    The default category needs no evidence before a reply (test_graph_evidence.py tests that).
+    """
     return json.dumps(
         {"category": category, "priority": priority, "needs_action": needs_action, **extra}
     )
