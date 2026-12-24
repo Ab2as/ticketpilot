@@ -28,10 +28,7 @@ from tests.agents.fakes import (
     tool_step,
     triage_step,
 )
-from tests.api.conftest import fake_tools_factory, make_runner
-
-DEMO_EMAIL = "demo1@example.com"
-NEW_TICKET = {"customer_email": DEMO_EMAIL, "subject": "Late order", "body": "Where is it?"}
+from tests.api.conftest import add_ticket, fake_tools_factory, make_runner
 
 
 def _sse_events(body: str) -> list[dict[str, Any]]:
@@ -62,9 +59,9 @@ async def test_post_creates_ticket_and_saves_agent_run(
             review_step(),
         ]
     )
-    client = api(make_runner(sessionmaker, llm))
+    client = await api(make_runner(sessionmaker, llm))
 
-    response = await client.post("/tickets", json=NEW_TICKET)
+    response = await client.new_ticket()
 
     assert response.status_code == 202
     ticket, run = await _load(sessionmaker, response.json()["ticket_id"])
@@ -91,9 +88,9 @@ async def test_triage_category_and_priority_are_saved_on_ticket(
     llm = FakeLLM(
         [triage_step("plan_change", "high"), reply_step("It is on its way."), review_step()]
     )
-    client = api(make_runner(sessionmaker, llm))
+    client = await api(make_runner(sessionmaker, llm))
 
-    response = await client.post("/tickets", json=NEW_TICKET)
+    response = await client.new_ticket()
 
     ticket, run = await _load(sessionmaker, response.json()["ticket_id"])
     assert (ticket.category, ticket.priority) == ("plan_change", "high")
@@ -108,9 +105,9 @@ async def test_triage_category_and_priority_are_saved_on_ticket(
 async def test_failed_triage_saves_escalation_and_escalates_ticket(
     api: Any, sessionmaker: async_sessionmaker[AsyncSession]
 ) -> None:
-    client = api(make_runner(sessionmaker, FakeLLM(["bad", "bad again"])))
+    client = await api(make_runner(sessionmaker, FakeLLM(["bad", "bad again"])))
 
-    response = await client.post("/tickets", json=NEW_TICKET)
+    response = await client.new_ticket()
 
     ticket, run = await _load(sessionmaker, response.json()["ticket_id"])
     assert (ticket.category, ticket.priority) == ("escalation", "medium")
@@ -131,36 +128,21 @@ async def test_ticket_ids_are_random_uuids(
             review_step(),
         ]
     )
-    client = api(make_runner(sessionmaker, llm))
+    client = await api(make_runner(sessionmaker, llm))
 
-    first = uuid.UUID((await client.post("/tickets", json=NEW_TICKET)).json()["ticket_id"])
-    second = uuid.UUID((await client.post("/tickets", json=NEW_TICKET)).json()["ticket_id"])
+    first = uuid.UUID((await client.new_ticket()).json()["ticket_id"])
+    second = uuid.UUID((await client.new_ticket()).json()["ticket_id"])
 
     assert first.version == 4 and second.version == 4
     assert first != second
 
 
-async def test_unknown_email_is_404_and_creates_nothing(
-    api: Any, sessionmaker: async_sessionmaker[AsyncSession]
-) -> None:
-    client = api(make_runner(sessionmaker, FakeLLM([])))
-    async with sessionmaker() as session:
-        before = len((await session.scalars(select(Ticket.id))).all())
-
-    response = await client.post("/tickets", json=NEW_TICKET | {"customer_email": "x@nowhere.test"})
-
-    assert response.status_code == 404
-    assert "x@nowhere.test" not in response.text
-    async with sessionmaker() as session:
-        assert len((await session.scalars(select(Ticket.id))).all()) == before
-
-
 async def test_invalid_body_is_422(
     api: Any, sessionmaker: async_sessionmaker[AsyncSession]
 ) -> None:
-    client = api(make_runner(sessionmaker, FakeLLM([])))
+    client = await api(make_runner(sessionmaker, FakeLLM([])))
 
-    response = await client.post("/tickets", json=NEW_TICKET | {"body": ""})
+    response = await client.new_ticket(body="")
 
     assert response.status_code == 422
 
@@ -173,9 +155,9 @@ async def test_mcp_not_configured_gives_needs_human_and_escalates(
         raise McpConfigError("MCP_AUTH_TOKEN is missing")
         yield  # pragma: no cover
 
-    client = api(make_runner(sessionmaker, FakeLLM([]), tools_factory=broken))
+    client = await api(make_runner(sessionmaker, FakeLLM([]), tools_factory=broken))
 
-    response = await client.post("/tickets", json=NEW_TICKET)
+    response = await client.new_ticket()
 
     ticket, run = await _load(sessionmaker, response.json()["ticket_id"])
     assert ticket.status == "escalated"
@@ -189,8 +171,8 @@ async def test_stream_replays_finished_run_from_database(
     llm = FakeLLM(
         [triage_step(), tool_step("get_customer"), reply_step("All good."), review_step()]
     )
-    client = api(make_runner(sessionmaker, llm))
-    ticket_id = (await client.post("/tickets", json=NEW_TICKET)).json()["ticket_id"]
+    client = await api(make_runner(sessionmaker, llm))
+    ticket_id = (await client.new_ticket()).json()["ticket_id"]
 
     response = await client.get(f"/tickets/{ticket_id}/stream")
 
@@ -222,9 +204,8 @@ async def test_stream_follows_a_live_run(
             return super().subscribe(ticket_id)
 
     bus = WatchedBus()
-    client = api(make_runner(sessionmaker, FakeLLM([]), bus=bus))
-    async with sessionmaker() as session:
-        ticket_id = (await session.scalars(select(Ticket.id).limit(1))).one()
+    client = await api(make_runner(sessionmaker, FakeLLM([]), bus=bus))
+    ticket_id = await add_ticket(sessionmaker, client.customers["lost_package"])
     bus.open(ticket_id)
     await bus.publish(ticket_id, {"type": "thought", "text": "a"})
 
@@ -240,7 +221,7 @@ async def test_stream_follows_a_live_run(
 async def test_stream_unknown_ticket_is_404(
     api: Any, sessionmaker: async_sessionmaker[AsyncSession]
 ) -> None:
-    client = api(make_runner(sessionmaker, FakeLLM([])))
+    client = await api(make_runner(sessionmaker, FakeLLM([])))
 
     response = await client.get(f"/tickets/{uuid.uuid4()}/stream")
 
@@ -270,9 +251,9 @@ async def test_agent_run_row_exists_before_any_write_action(
     payment_id = str(uuid.uuid4())
     llm = FakeLLM([triage_step(), propose_refund_step(payment_id, 500), review_step()])
     tools = _RunRowCheckingTools(sessionmaker)
-    client = api(make_runner(sessionmaker, llm, tools_factory=fake_tools_factory(tools)))
+    client = await api(make_runner(sessionmaker, llm, tools_factory=fake_tools_factory(tools)))
 
-    response = await client.post("/tickets", json=NEW_TICKET)
+    response = await client.new_ticket()
 
     ticket, run = await _load(sessionmaker, response.json()["ticket_id"])
     assert tools.run_row_existed == [True, True]
@@ -289,9 +270,9 @@ async def test_refund_needing_approval_sets_ticket_awaiting_approval(
 ) -> None:
     llm = FakeLLM([triage_step(), propose_refund_step(str(uuid.uuid4()), 500), review_step()])
     tools = RefundTools(profile=customer(plan="free", refunds_last_30_days=2))  # score 40
-    client = api(make_runner(sessionmaker, llm, tools_factory=fake_tools_factory(tools)))
+    client = await api(make_runner(sessionmaker, llm, tools_factory=fake_tools_factory(tools)))
 
-    response = await client.post("/tickets", json=NEW_TICKET)
+    response = await client.new_ticket()
 
     ticket, run = await _load(sessionmaker, response.json()["ticket_id"])
     assert ticket.status == "awaiting_approval" and ticket.resolved_at is None
@@ -308,9 +289,9 @@ async def test_blocked_refund_escalates_ticket(
     tools = RefundTools(
         profile=customer(plan="free", refunds_last_30_days=5, lifetime_value_paise=0)
     )
-    client = api(make_runner(sessionmaker, llm, tools_factory=fake_tools_factory(tools)))
+    client = await api(make_runner(sessionmaker, llm, tools_factory=fake_tools_factory(tools)))
 
-    response = await client.post("/tickets", json=NEW_TICKET)
+    response = await client.new_ticket()
 
     ticket, run = await _load(sessionmaker, response.json()["ticket_id"])
     assert ticket.status == "escalated"
@@ -321,9 +302,9 @@ async def test_unexpected_crash_still_saves_run_and_escalates(
     api: Any, sessionmaker: async_sessionmaker[AsyncSession]
 ) -> None:
     llm = FakeLLM([RuntimeError("bug in a node")])
-    client = api(make_runner(sessionmaker, llm))
+    client = await api(make_runner(sessionmaker, llm))
 
-    response = await client.post("/tickets", json=NEW_TICKET)
+    response = await client.new_ticket()
 
     ticket, run = await _load(sessionmaker, response.json()["ticket_id"])
     assert ticket.status == "escalated"
@@ -340,8 +321,8 @@ async def test_stream_never_sends_raw_tool_data(
     data = {"email": PRIVATE_MARKER, "orders": [{"id": 1}, {"id": 2}]}
     tools = FakeTools({"get_orders": ToolResult(ok=True, data=data)})
     llm = FakeLLM([triage_step(), tool_step("get_orders"), reply_step("Checked."), review_step()])
-    client = api(make_runner(sessionmaker, llm, tools_factory=fake_tools_factory(tools)))
-    ticket_id = (await client.post("/tickets", json=NEW_TICKET)).json()["ticket_id"]
+    client = await api(make_runner(sessionmaker, llm, tools_factory=fake_tools_factory(tools)))
+    ticket_id = (await client.new_ticket()).json()["ticket_id"]
 
     response = await client.get(f"/tickets/{ticket_id}/stream")
 
@@ -366,9 +347,8 @@ async def test_live_stream_redacts_tool_data_and_errors(
     api: Any, sessionmaker: async_sessionmaker[AsyncSession]
 ) -> None:
     bus = RunEventBus()
-    client = api(make_runner(sessionmaker, FakeLLM([]), bus=bus))
-    async with sessionmaker() as session:
-        ticket_id = (await session.scalars(select(Ticket.id).limit(1))).one()
+    client = await api(make_runner(sessionmaker, FakeLLM([]), bus=bus))
+    ticket_id = await add_ticket(sessionmaker, client.customers["lost_package"])
     bus.open(ticket_id)
     await bus.publish(
         ticket_id,
@@ -425,8 +405,8 @@ async def test_replay_leaves_out_a_reply_that_was_replaced(
     """After an undo the saved run must not still tell the customer they were refunded."""
     tools = RefundTools()
     llm = FakeLLM([triage_step(), propose_refund_step(str(uuid.uuid4()), 500), review_step()])
-    client = api(make_runner(sessionmaker, llm, tools_factory=fake_tools_factory(tools)))
-    ticket_id = (await client.post("/tickets", json=NEW_TICKET)).json()["ticket_id"]
+    client = await api(make_runner(sessionmaker, llm, tools_factory=fake_tools_factory(tools)))
+    ticket_id = (await client.new_ticket()).json()["ticket_id"]
     before = await client.get(f"/tickets/{ticket_id}/stream")
     _, run = await _load(sessionmaker, ticket_id)
     async with sessionmaker() as session:

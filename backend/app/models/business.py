@@ -27,6 +27,11 @@ class Customer(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
     email: Mapped[str] = mapped_column(String(320), unique=True)
     plan: Mapped[str] = mapped_column(String(32))
     lifetime_value_paise: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
+    # Set only on a visitor's copy of a demo customer (app/demo/). It decides who may see the
+    # customer and what cleanup deletes.
+    demo_session_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("demo_sessions.id", ondelete="RESTRICT"), index=True
+    )
 
 
 class Order(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):

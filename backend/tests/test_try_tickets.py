@@ -13,6 +13,8 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.core.config import Settings
+from app.main import app
+from seed.data import DEMO_CUSTOMERS
 from tests.agents.fakes import FakeLLM, FakeTools, reply_step, review_step, triage_step
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "try_tickets.py"
@@ -68,12 +70,13 @@ def test_accepts_a_local_setup() -> None:
 def test_cases_are_five_wordings_of_demo1_and_demo6_and_the_others() -> None:
     cases = try_tickets.CASES
     assert len(cases) == 15
-    assert {c.email for c in cases[:5]} == {"demo1@example.com"}
+    assert {c.customer for c in cases[:5]} == {"duplicate_charge"}
     assert len({c.body for c in cases[:5]}) == 5
-    assert [c.email for c in cases[5:7]] == ["demo5@example.com", "demo8@example.com"]
-    assert cases[7].email == "demo2@example.com"
-    assert {c.email for c in cases[8:13]} == {"demo6@example.com"}
+    assert [c.customer for c in cases[5:7]] == ["many_refunds", "high_value_refund"]
+    assert cases[7].customer == "delayed_shipment"
+    assert {c.customer for c in cases[8:13]} == {"lost_package"}
     assert len({c.body for c in cases[8:13]}) == 5
+    assert {c.customer for c in cases} <= {d.key for d in DEMO_CUSTOMERS}
 
 
 def test_only_selects_by_the_start_of_the_label() -> None:
@@ -142,7 +145,7 @@ def test_tools_called_marks_failed_calls() -> None:
     ]  # fmt: skip
 
 
-async def test_run_case_reseeds_and_reports_the_run(migrated_url: str) -> None:
+async def test_run_case_uses_its_own_demo_copy_and_clears_nothing(migrated_url: str) -> None:
     @asynccontextmanager
     async def tools() -> AsyncIterator[FakeTools]:
         yield FakeTools()
@@ -164,15 +167,22 @@ async def test_run_case_reseeds_and_reports_the_run(migrated_url: str) -> None:
         )
 
         async with engine.connect() as conn:
-            left = await conn.scalar(
-                text("SELECT count(*) FROM customers WHERE email = 'left@example.com'")
-            )
+            emails = (
+                await conn.execute(
+                    text(
+                        "SELECT c.email FROM customers c LEFT JOIN tickets t "
+                        "ON t.customer_id = c.id ORDER BY t.id IS NULL, c.email"
+                    )
+                )
+            ).scalars().all()  # fmt: skip
     finally:
         await engine.dispose()
-    assert left == 0, "the database is seeded again before the run"
+    assert len(emails) == 9 and "left@example.com" in emails, "nothing was cleared"
+    assert emails[0].startswith("demo1+"), "the ticket belongs to the visitor's demo1"
     assert (row.outcome, row.reason, row.risk_score) == ("replied", None, None)
     assert (row.refunded_paise, row.reshipped, row.llm_calls) == (0, 0, 3)
     assert [step["type"] for step in row.steps] == ["triage", "thought", "review", "reply"]
+    assert app.dependency_overrides == {}, "the app is left as it was"
 
 
 def test_a_bad_save_path_is_refused_before_any_run(tmp_path: Path) -> None:

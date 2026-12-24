@@ -28,6 +28,8 @@ SEEDED_TABLES: tuple[str, ...] = (
     "tickets",
     "kb_chunks",
 )
+# A demo session without its customers is useless.
+CLEARED_TABLES = (*SEEDED_TABLES, "demo_sessions")
 
 
 def _rows_by_table(data: SeedDataset) -> dict[str, list[dict[str, Any]]]:
@@ -45,7 +47,7 @@ async def seed_database(database_url: str, *, env: str) -> dict[str, int]:
         async with engine.begin() as conn:
             # CASCADE also clears agent_runs, actions and approvals, which point at tickets.
             # Table names are the fixed constants above, never user input.
-            await conn.execute(text(f"TRUNCATE {', '.join(SEEDED_TABLES)} CASCADE"))
+            await conn.execute(text(f"TRUNCATE {', '.join(CLEARED_TABLES)} CASCADE"))
             for table, rows in rows_by_table.items():
                 await conn.execute(insert(Base.metadata.tables[table]), rows)
     finally:

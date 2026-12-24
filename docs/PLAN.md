@@ -274,6 +274,9 @@ The plan takes 6 weeks at about 10–12 hours a week alongside your job. Everyth
 
 **Week 4 — Frontend**
 
+- [x] Visitor sessions: `POST /demo/start` gives each visitor a private copy of the demo customers for 24 hours, and every ticket and action route reaches only that copy
+- [ ] CSRF protection for the visitor routes, before the API is public
+- [ ] Run `python -m app.demo.cleanup` on a schedule
 - [ ] Customer portal with one-click sample tickets
 - [ ] Live agent view that renders streamed steps
 - [ ] Admin dashboard: approval queue, audit log with Undo, metrics

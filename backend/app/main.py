@@ -7,6 +7,7 @@ from app.agents.approvals import ApprovalService
 from app.agents.events import RunEventBus
 from app.agents.runner import AgentRunner, mcp_tools_factory
 from app.api.admin_actions import router as admin_actions_router
+from app.api.demo import router as demo_router
 from app.api.health import router as health_router
 from app.api.tickets import router as tickets_router
 from app.core.admin_auth import require_admin_token
@@ -37,5 +38,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(title="TicketPilot API", lifespan=lifespan)
 app.include_router(health_router)
+app.include_router(demo_router)
 app.include_router(tickets_router)
 app.include_router(admin_actions_router)

@@ -1,7 +1,7 @@
 """Rules about an order that hold for refunds and reships alike.
 
-Call them under lock_customer (actions.py) when the answer decides an execution: every refund,
-reship and undo takes that lock, so the answer cannot change before the commit.
+Call them under lock_customer (app/core/locks.py) when the answer decides an execution: every
+refund, reship and undo takes that lock, so the answer cannot change before the commit.
 """
 
 import uuid
