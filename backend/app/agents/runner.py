@@ -113,7 +113,7 @@ class AgentRunner:
                     result = _handover("internal_error")
             latency_ms = round((time.perf_counter() - started) * 1000)
             try:
-                await self._save(ticket_id, run_id, result, latency_ms)
+                saved = await self._save(ticket_id, run_id, result, latency_ms)
             except Exception as exc:
                 _log_exception("agent_run_save_failed", ticket_id, run_id, exc)
                 await self.bus.publish(
@@ -125,17 +125,15 @@ class AgentRunner:
                 {
                     "type": "done",
                     "run_id": str(run_id),
-                    "outcome": result.outcome,
-                    "reason": result.reason,
-                    "draft_reply": result.draft_reply,
+                    **{key: saved.get(key) for key in ("outcome", "reason", "draft_reply")},
                 },
             )
             _log(
                 "agent_run_finished",
                 ticket_id,
                 run_id,
-                outcome=result.outcome,
-                reason=result.reason,
+                outcome=saved["outcome"],
+                reason=saved["reason"],
                 llm_calls=result.llm_calls,
                 latency_ms=latency_ms,
             )
@@ -217,27 +215,39 @@ class AgentRunner:
 
     async def _save(
         self, ticket_id: uuid.UUID, run_id: uuid.UUID, result: AgentResult, latency_ms: int
-    ) -> None:
+    ) -> dict[str, Any]:
+        """Returns the saved graph_state.
+
+        A run that was given up in the meantime (app/demo/recovery.py) stays failed: the visitor
+        has been told so. Only what it did is added.
+        """
         async with self._sessionmaker() as session:
             # With the run, so the slot of a run that could not be saved expires instead.
             await release_slot(session, ticket_id)
             # Usually saved at run start; missing when the run crashed before that.
-            run = await session.get(AgentRun, run_id)
+            run = await session.get(AgentRun, run_id, with_for_update=True)
             if run is None:
                 run = AgentRun(id=run_id, ticket_id=ticket_id)
                 session.add(run)
-            run.graph_state = {
+            given_up = run.graph_state is not None and run.graph_state.get("outcome") is not None
+            state = {
                 "outcome": result.outcome,
                 "reason": result.reason,
                 "draft_reply": result.draft_reply,
                 "llm_calls": result.llm_calls,
                 "triage": result.triage.model_dump(mode="json") if result.triage else None,
             }
+            if given_up:
+                state = run.graph_state
+            run.graph_state = state
             run.steps = result.steps
             run.tokens_in = result.tokens_in
             run.tokens_out = result.tokens_out
             run.cost_micro_usd = 0  # local Ollama; Bedrock pricing comes with that provider
             run.latency_ms = latency_ms
+            if given_up:
+                await session.commit()
+                return state
             ticket = await session.get_one(Ticket, ticket_id)
             if result.triage is not None:
                 # Advisory labels for the queue; never used for authorization.
@@ -253,3 +263,4 @@ class AgentRunner:
             if ticket.status == TicketStatus.RESOLVED:
                 ticket.resolved_at = datetime.now(UTC)
             await session.commit()
+            return state
