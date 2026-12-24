@@ -370,6 +370,7 @@ async def _rescore(
             lifetime_value_paise=customer.lifetime_value_paise,
             previously_refunded_paise=kind.previously_refunded_paise(target),
             auto_rule_met=await kind.auto_rule_met(session, target, params),
+            wants_money_back=False,  # only decides who may approve, and a person has
         ),
         auto_cap_paise=auto_cap_paise,
     )

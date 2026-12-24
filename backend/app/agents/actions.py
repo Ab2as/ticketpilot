@@ -117,11 +117,14 @@ def executed_reply(proposal: Proposal, result: Any) -> str:
     return refund_reply(refund.amount_paise, refund.refundable_after_paise == 0)
 
 
-def risk_input(proposal: Proposal, customer: Any, dry_run: Any) -> RiskInput:
+def risk_input(
+    proposal: Proposal, customer: Any, dry_run: Any, *, wants_money_back: bool
+) -> RiskInput:
     """Risk inputs from the proposal and tool results the graph fetched itself.
 
     customer is get_customer's data (its 30-day counts use the MCP server's clock);
     dry_run is the dry run's data. Raises ValueError when either is not usable.
+    wants_money_back comes from the ticket text.
     """
     profile = _CustomerProfile.model_validate(customer)
     if isinstance(proposal, ReshipProposal):
@@ -141,6 +144,7 @@ def risk_input(proposal: Proposal, customer: Any, dry_run: Any) -> RiskInput:
         lifetime_value_paise=profile.lifetime_value_paise,
         previously_refunded_paise=refunded,
         auto_rule_met=owed,
+        wants_money_back=wants_money_back,
     )
 
 

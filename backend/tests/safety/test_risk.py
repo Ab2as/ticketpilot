@@ -37,6 +37,7 @@ def _demo_input(key: str) -> RiskInput:
             for p in payments
         )
         > 1,
+        wants_money_back=False,
     )
 
 
@@ -49,6 +50,7 @@ def _input(**overrides: Any) -> RiskInput:
         "lifetime_value_paise": 1_000_000,
         "previously_refunded_paise": 0,
         "auto_rule_met": True,
+        "wants_money_back": False,
     }
     return RiskInput(**(fields | overrides))
 
@@ -132,7 +134,12 @@ def test_amount_tiers(amount: int, points: int) -> None:
     ],
 )
 def test_route_boundaries(score: int, route: str) -> None:
-    assert route_action("issue_refund", score, 1_000, CAP, auto_rule_met=True)[0] == route
+    assert (
+        route_action("issue_refund", score, 1_000, CAP, auto_rule_met=True, wants_money_back=False)[
+            0
+        ]
+        == route
+    )
 
 
 @pytest.mark.parametrize(
@@ -145,7 +152,9 @@ def test_route_boundaries(score: int, route: str) -> None:
     ],
 )
 def test_auto_refund_cap_never_runs_automatically(score: int, amount: int, route: str) -> None:
-    result_route, reasons = route_action("issue_refund", score, amount, CAP, auto_rule_met=True)
+    result_route, reasons = route_action(
+        "issue_refund", score, amount, CAP, auto_rule_met=True, wants_money_back=False
+    )
 
     assert result_route == route
     if amount > CAP and route == "approval":
@@ -154,7 +163,9 @@ def test_auto_refund_cap_never_runs_automatically(score: int, amount: int, route
 
 @pytest.mark.parametrize(("score", "route"), [(0, "approval"), (50, "approval"), (71, "blocked")])
 def test_only_a_confirmed_duplicate_runs_automatically(score: int, route: str) -> None:
-    result_route, reasons = route_action("issue_refund", score, 1_000, CAP, auto_rule_met=False)
+    result_route, reasons = route_action(
+        "issue_refund", score, 1_000, CAP, auto_rule_met=False, wants_money_back=False
+    )
 
     assert result_route == route
     if route == "approval":
@@ -219,3 +230,23 @@ def test_earlier_refunds_and_reships_raise_a_reships_score_to_approval() -> None
 @pytest.mark.parametrize("action", get_args(RiskAction))
 def test_every_action_has_points_and_a_reason_for_a_person(action: str) -> None:
     assert action in risk_config.ACTION_POINTS and action in risk_config.AUTO_RULE_NOT_MET
+
+
+def test_wanting_money_back_holds_a_reship_but_not_a_refund() -> None:
+    reship = assess(_reship(wants_money_back=True), auto_cap_paise=CAP)
+    refund = assess(_input(wants_money_back=True), auto_cap_paise=CAP)
+
+    assert (reship.route, reship.route_reasons) == ("approval", ["customer_asked_for_money_back"])
+    assert reship.score == assess(_reship(), auto_cap_paise=CAP).score
+    assert (refund.route, refund.route_reasons) == ("auto", [])
+
+
+def test_wanting_money_back_never_lowers_a_blocked_route() -> None:
+    risky = _reship(
+        wants_money_back=True,
+        amount_paise=50_000_000,
+        refunds_and_reships_last_30_days=9,
+        lifetime_value_paise=0,
+    )
+
+    assert assess(risky, auto_cap_paise=CAP).route == "blocked"

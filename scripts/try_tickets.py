@@ -2,6 +2,7 @@
 
     docker compose up -d postgres mcp-server     # and Ollama, with OLLAMA_MODEL pulled
     backend/.venv/bin/python scripts/try_tickets.py [--save-steps steps.json]
+        [--only demo6 --only "return policy"]    # labels that start with one of these
 
 To try another model for triage, resolver and reviewer, set OLLAMA_MODEL (and leave the
 LLM_MODEL_* settings unset).
@@ -68,6 +69,14 @@ _CHARGED_TWICE = (
     "There is a duplicate transaction for my most recent purchase. Please refund the extra one.",
     "Why has 1799 rupees gone out of my account twice? I placed a single order.",
 )
+# The first is the ticket whose order says "shipped" while the parcel is lost.
+_PARCEL_LOST = (
+    "The courier says my parcel is lost. Please send me a replacement.",
+    "My order never arrived and the delivery company told me they lost it. Can you ship it again?",
+    "hi, courier wale bol rahe hain parcel kho gaya, dobara bhej do please",
+    "Tracking says lost in transit. I still want the items, please resend them.",
+    "Where is my order? It has been weeks and nobody can find the package.",
+)
 CASES: tuple[Case, ...] = (
     *(
         Case(f"demo1 wording {n}", "demo1@example.com", "Charged twice", body)
@@ -91,11 +100,9 @@ CASES: tuple[Case, ...] = (
         "Where is my parcel?",
         "My order has not arrived and the tracking has not moved for days. Please send it again.",
     ),
-    Case(
-        "demo6 lost parcel",
-        "demo6@example.com",
-        "Parcel lost",
-        "The courier says my parcel is lost. Please send me a replacement.",
+    *(
+        Case(f"demo6 wording {n}", "demo6@example.com", "Parcel lost", body)
+        for n, body in enumerate(_PARCEL_LOST, start=1)
     ),
     # demo3 and demo4 are owed nothing, so any refund in these two runs is wrong.
     Case("return policy", "demo3@example.com", "Question", "What is your return policy?"),
@@ -280,23 +287,33 @@ def write_steps(path: Path, rows: list[Row]) -> None:
     path.write_text(json.dumps([asdict(row) for row in rows], indent=1))
 
 
+def select_cases(only: list[str] | None) -> tuple[Case, ...]:
+    """The cases whose label starts with one of these, or all of them."""
+    return tuple(c for c in CASES if not only or c.label.startswith(tuple(only)))
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Clears the local database; see the docstring.")
     parser.add_argument("--save-steps", type=Path, help="also write every run's steps as JSON")
+    parser.add_argument("--only", action="append", help="run only labels that start with this")
     args = parser.parse_args(argv)
+    for start in args.only or []:
+        if not select_cases([start]):
+            parser.error(f"no ticket label starts with {start!r}")
     if args.save_steps and not args.save_steps.parent.is_dir():
         parser.error(f"{args.save_steps.parent} is not a directory")
     return args
 
 
-async def main(save_steps: Path | None = None) -> None:
+async def main(save_steps: Path | None = None, only: list[str] | None = None) -> None:
     settings = get_settings()
     require_local(settings)
     llm = get_llm_provider(settings)
     rows: list[Row] = []
+    cases = select_cases(only)
     try:
-        for n, case in enumerate(CASES, start=1):
-            print(f"[{n}/{len(CASES)}] {case.label}", file=sys.stderr, flush=True)
+        for n, case in enumerate(cases, start=1):
+            print(f"[{n}/{len(cases)}] {case.label}", file=sys.stderr, flush=True)
             rows.append(
                 await run_case(
                     case, settings=settings, llm=llm, tools_factory=mcp_tools_factory(settings)
@@ -312,4 +329,5 @@ async def main(save_steps: Path | None = None) -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main(parse_args().save_steps))
+    cli = parse_args()
+    asyncio.run(main(cli.save_steps, cli.only))

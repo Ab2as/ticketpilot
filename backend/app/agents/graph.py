@@ -23,7 +23,10 @@ Safety in code, not only in the prompt:
   key comes from run_id and the action index, never from the LLM. At most
   MAX_ACTIONS_PER_RUN actions per run; anything above agent_auto_refund_cap_paise, a refund
   that the MCP server does not confirm as a duplicate charge and a reship whose shipment it does
-  not confirm as lost never run automatically;
+  not confirm as lost never run automatically, nor does a reship when the ticket asks for
+  money back;
+- a reply needs the tool result its triage category calls for, and cannot be all a delivery
+  ticket gets when a shipment is lost or delayed (app/safety/evidence.py);
 - customer_id comes from the ticket record and is injected into every tool call;
 - a step limit, per-call timeouts and retries with backoff; any failure ends the run
   with a safe "needs human" result instead of a guess;
@@ -57,7 +60,9 @@ from app.agents.prompts.resolver import (
     ACTION_CLAIM_FEEDBACK,
     ELIGIBILITY_FEEDBACK,
     INVALID_OUTPUT_FEEDBACK,
+    SHIPMENT_PROBLEM_FEEDBACK,
     SYSTEM_PROMPT,
+    evidence_feedback,
     ticket_message,
     tool_result_message,
 )
@@ -68,6 +73,9 @@ from app.agents.tools import ToolArgsError, build_tool_args, require_seen_ids
 from app.agents.triage import TriageResult, run_triage
 from app.core.config import Settings
 from app.core.llm import ChatMessage, LLMProvider
+from app.models.enums import TicketCategory
+from app.safety.evidence import missing_evidence, shows_shipment_problem
+from app.safety.refund_request import asks_for_money_back
 from app.safety.reply_checks import claims_action, denies_eligibility
 from app.safety.risk import RiskAssessment, assess
 
@@ -111,6 +119,8 @@ class _State(TypedDict):
     triage: TriageResult | None
     triage_llm_calls: int
     corrections: int
+    # Reasons a reply was refused for missing facts; each gives one more try.
+    sent_back: list[str]
     tokens_in: int
     tokens_out: int
     pending: dict[str, Any] | None
@@ -199,16 +209,44 @@ def _build_graph(
         state: _State, update: dict[str, Any], event: str, feedback: str, reason: str
     ) -> dict[str, Any]:
         """Give the model one more try after a format or policy error, then hand over."""
+        spent = state["corrections"] >= MAX_CORRECTIONS
+        update = {**update, "corrections": state["corrections"] + 1}
+        return await try_again(state, update, {"type": event}, feedback, reason, spent=spent)
+
+    async def send_back(
+        state: _State,
+        update: dict[str, Any],
+        feedback: str,
+        reason: str,
+        *,
+        no_action_left: bool = False,
+    ) -> dict[str, Any]:
+        """Refuse a reply that does not rest on the facts: one more try per reason, not
+        counted as a correction, then hand over."""
+        # With no action left the model could only repeat itself.
+        spent = reason in state["sent_back"] or no_action_left
+        update = {**update, "sent_back": [*state["sent_back"], reason]}
+        event = {"type": "reply_rejected", "reason": reason}
+        return await try_again(state, update, event, feedback, reason, spent=spent)
+
+    async def try_again(
+        state: _State,
+        update: dict[str, Any],
+        event: dict[str, Any],
+        feedback: str,
+        reason: str,
+        *,
+        spent: bool,
+    ) -> dict[str, Any]:
         merged: _State = {**state, **update}  # type: ignore[typeddict-item]
-        merged["steps"] = await record(merged, {"type": event})
-        if merged["corrections"] >= MAX_CORRECTIONS:
+        merged["steps"] = await record(merged, event)
+        if spent:
             return {**update, "steps": merged["steps"], **(await needs_human(merged, reason))}
         messages = [*merged["messages"], ChatMessage(role="user", content=feedback)]
         return {
             **update,
             "steps": merged["steps"],
             "messages": messages,
-            "corrections": merged["corrections"] + 1,
             "next": "agent",
         }
 
@@ -283,6 +321,18 @@ def _build_graph(
                     "reply_rejected",
                     ELIGIBILITY_FEEDBACK,
                     "reply_denies_eligibility",
+                )
+            category = state["triage"].category if state["triage"] else None
+            if category and (tool := missing_evidence(category, steps)):
+                feedback_text = evidence_feedback(tool)
+                return await send_back(state, update, feedback_text, "reply_without_evidence")
+            if category == TicketCategory.DELIVERY_ISSUE and shows_shipment_problem(steps):
+                return await send_back(
+                    state,
+                    update,
+                    SHIPMENT_PROBLEM_FEEDBACK,
+                    "reply_ignores_shipment_problem",
+                    no_action_left=state["actions_taken"] >= MAX_ACTIONS_PER_RUN,
                 )
             return {**update, "proposal": None, "reply": reply, "next": "review"}
 
@@ -434,7 +484,12 @@ def _build_graph(
             if profile is None:
                 return state, None, await needs_human(state, "tool_unavailable")
             try:
-                inputs = risk_input(proposal, profile.data if profile.ok else None, dry.data)
+                inputs = risk_input(
+                    proposal,
+                    profile.data if profile.ok else None,
+                    dry.data,
+                    wants_money_back=asks_for_money_back(ticket.subject, ticket.body),
+                )
             except ValueError:
                 return state, None, await needs_human(state, "risk_inputs_unavailable")
             assessment = assess(inputs, auto_cap_paise=settings.agent_auto_refund_cap_paise)
@@ -550,6 +605,7 @@ async def run_resolver(
         "triage": None,
         "triage_llm_calls": 0,
         "corrections": 0,
+        "sent_back": [],
         "tokens_in": 0,
         "tokens_out": 0,
         "pending": None,

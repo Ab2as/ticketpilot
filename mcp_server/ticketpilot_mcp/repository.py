@@ -102,20 +102,37 @@ async def count_recent_refunds_and_reships(
     return refunds + await count_recent_reships(session, customer_id, now=now)
 
 
+# The order's live shipment: its reshipment if it has one, never a cancelled one.
+_NOT_CANCELLED = Shipment.status != ShipmentStatus.CANCELLED.value
+_LIVE_FIRST = (Shipment.is_reshipment.desc(), Shipment.created_at.desc(), Shipment.id)
+
+
 async def current_shipment(
     session: AsyncSession, order_id: uuid.UUID, *, lock: bool = False
 ) -> Shipment | None:
-    """The order's live shipment: its reshipment if it has one, never a cancelled one."""
     stmt = (
         select(Shipment)
-        .where(Shipment.order_id == order_id, Shipment.status != ShipmentStatus.CANCELLED.value)
-        .order_by(Shipment.is_reshipment.desc(), Shipment.created_at.desc(), Shipment.id)
+        .where(Shipment.order_id == order_id, _NOT_CANCELLED)
+        .order_by(*_LIVE_FIRST)
         .limit(1)
     )
     if lock:
         stmt = stmt.with_for_update()
     shipment: Shipment | None = await session.scalar(stmt)
     return shipment
+
+
+async def _current_shipment_statuses(
+    session: AsyncSession, order_ids: list[uuid.UUID]
+) -> dict[uuid.UUID, ShipmentStatus]:
+    """current_shipment's status for many orders in one query. Orders without one are absent."""
+    rows = await session.execute(
+        select(Shipment.order_id, Shipment.status)
+        .distinct(Shipment.order_id)
+        .where(Shipment.order_id.in_(order_ids), _NOT_CANCELLED)
+        .order_by(Shipment.order_id, *_LIVE_FIRST)
+    )
+    return {order_id: ShipmentStatus(status) for order_id, status in rows}
 
 
 async def get_customer(
@@ -161,6 +178,7 @@ async def get_orders(session: AsyncSession, params: GetOrdersInput) -> OrdersOut
             .limit(params.limit)
         )
     ).all()
+    shipments = await _current_shipment_statuses(session, [o.id for o in orders])
     return OrdersOut(
         customer_id=params.customer_id,
         orders=[
@@ -171,6 +189,7 @@ async def get_orders(session: AsyncSession, params: GetOrdersInput) -> OrdersOut
                 items=[OrderItem.model_validate(item) for item in o.items],
                 created_at=o.created_at,
                 shipped_at=o.shipped_at,
+                shipment_status=shipments.get(o.id),
             )
             for o in orders
         ],

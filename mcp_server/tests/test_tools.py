@@ -213,6 +213,33 @@ async def test_get_orders_returns_only_this_customers_orders_newest_first(
     assert first["items"] == want["items"]
 
 
+@pytest.mark.parametrize(
+    ("key", "status"),
+    [("lost_package", ShipmentStatus.LOST), ("delayed_shipment", ShipmentStatus.DELAYED)],
+)
+async def test_get_orders_shows_the_shipment_status(
+    client: Client, demo: dict[str, DemoCustomer], key: str, status: ShipmentStatus
+) -> None:
+    data = await call_ok(client, "get_orders", customer_id=str(demo[key].id))
+
+    [order] = data["orders"]
+    assert (order["status"], order["shipment_status"]) == ("shipped", status.value)
+
+
+async def test_get_orders_gives_each_order_its_own_shipment_status(client: Client) -> None:
+    by_order = {str(s["order_id"]): s["status"] for s in DATASET.shipments}
+    unshipped = next(o for o in DATASET.orders if o["status"] == OrderStatus.PAID.value)
+    owners = {o["customer_id"] for o in DATASET.orders[:40]} | {unshipped["customer_id"]}
+
+    seen = {}
+    for customer_id in owners:
+        data = await call_ok(client, "get_orders", customer_id=str(customer_id), limit=50)
+        seen |= {o["id"]: o["shipment_status"] for o in data["orders"]}
+
+    assert seen == {order_id: by_order.get(order_id) for order_id in seen}
+    assert seen[str(unshipped["id"])] is None
+
+
 async def test_get_orders_respects_limit(client: Client, demo: dict[str, DemoCustomer]) -> None:
     data = await call_ok(client, "get_orders", customer_id=str(demo["many_refunds"].id), limit=2)
 

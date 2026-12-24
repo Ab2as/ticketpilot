@@ -31,7 +31,7 @@ from ticketpilot_mcp import actions, refunds, repository, reships
 from ticketpilot_mcp.actions import UndoInput, UndoResultOut
 from ticketpilot_mcp.db import create_write_engine
 from ticketpilot_mcp.reships import RESHIP, ReshipOrderInput, ReshipResultOut
-from ticketpilot_mcp.schemas import GetCustomerInput, GetShipmentInput
+from ticketpilot_mcp.schemas import GetCustomerInput, GetOrdersInput, GetShipmentInput
 
 pytestmark = pytest.mark.anyio
 
@@ -670,6 +670,11 @@ async def test_undo_cancels_the_reshipment_and_shows_the_original_again(
         async with owner() as session:
             params = GetShipmentInput(customer_id=case.customer_id, order_id=case.order_id)
             shipment = await repository.get_shipment(session, params)
+            orders = await repository.get_orders(
+                session, GetOrdersInput(customer_id=case.customer_id)
+            )
+            [order] = [o for o in orders.orders if o.id == case.order_id]
+            assert order.shipment_status == shipment.status, "both tools show the same shipment"
             return shipment.status.value, shipment.is_reshipment
 
     assert await shown() == ("label_created", True)

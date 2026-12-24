@@ -89,16 +89,16 @@ async def test_triage_category_and_priority_are_saved_on_ticket(
     api: Any, sessionmaker: async_sessionmaker[AsyncSession]
 ) -> None:
     llm = FakeLLM(
-        [triage_step("delivery_issue", "high"), reply_step("It is on its way."), review_step()]
+        [triage_step("plan_change", "high"), reply_step("It is on its way."), review_step()]
     )
     client = api(make_runner(sessionmaker, llm))
 
     response = await client.post("/tickets", json=NEW_TICKET)
 
     ticket, run = await _load(sessionmaker, response.json()["ticket_id"])
-    assert (ticket.category, ticket.priority) == ("delivery_issue", "high")
+    assert (ticket.category, ticket.priority) == ("plan_change", "high")
     assert run.graph_state["triage"] == {
-        "category": "delivery_issue",
+        "category": "plan_change",
         "priority": "high",
         "needs_action": False,
         "fallback": False,

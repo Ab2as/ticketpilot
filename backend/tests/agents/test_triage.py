@@ -42,19 +42,17 @@ async def _run(llm: FakeLLM, tools: FakeTools | None = None, **overrides: Any) -
 
 
 async def test_triage_result_is_returned_and_resolver_runs() -> None:
-    llm = FakeLLM(
-        [triage_step("delivery_issue", "high", True), reply_step("It is delayed."), review_step()]
-    )
+    llm = FakeLLM([triage_step("plan_change", "high", True), reply_step("Noted."), review_step()])
 
     result = await _run(llm)
 
     assert result.triage == TriageResult(
-        category="delivery_issue", priority="high", needs_action=True, fallback=False
+        category="plan_change", priority="high", needs_action=True, fallback=False
     )
     assert result.steps[0] == {
         "step": 0,
         "type": "triage",
-        "category": "delivery_issue",
+        "category": "plan_change",
         "priority": "high",
         "needs_action": True,
         "fallback": False,
@@ -64,14 +62,14 @@ async def test_triage_result_is_returned_and_resolver_runs() -> None:
 
 
 async def test_category_is_passed_to_resolver_as_context() -> None:
-    llm = FakeLLM([triage_step("billing_issue"), reply_step("Checked."), review_step()])
+    llm = FakeLLM([triage_step("plan_change"), reply_step("Checked."), review_step()])
 
     await _run(llm)
 
     triage_messages, resolver_messages, _ = llm.calls
-    assert "billing_issue" not in triage_messages[1].content
+    assert "plan_change" not in triage_messages[1].content
     first_user = resolver_messages[1].content
-    assert "billing_issue" in first_user
+    assert "plan_change" in first_user
     assert "advisory" in first_user
 
 

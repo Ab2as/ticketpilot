@@ -73,12 +73,12 @@ async def app(flow_db_url: str, auth_token: str) -> AsyncIterator[ASGIApp]:
     await write.dispose()
 
 
-async def _start_run(owner: Sessions, customer_id: uuid.UUID) -> tuple[TicketContext, uuid.UUID]:
+async def _start_run(
+    owner: Sessions, customer_id: uuid.UUID, body: str = "Please refund"
+) -> tuple[TicketContext, uuid.UUID]:
     """A ticket and its agent_runs row, as the runner saves them before the graph runs."""
     async with owner() as session:
-        ticket = Ticket(
-            customer_id=customer_id, subject="Refund", body="Please refund", status="open"
-        )
+        ticket = Ticket(customer_id=customer_id, subject="Help", body=body, status="open")
         session.add(ticket)
         await session.flush()
         run = AgentRun(
@@ -186,7 +186,12 @@ async def test_a_small_low_risk_refund_without_a_duplicate_charge_waits_for_a_pe
 
 
 async def _run_reship(
-    app: ASGIApp, auth_token: str, owner: Sessions, key: str, order_id: uuid.UUID | None = None
+    app: ASGIApp,
+    auth_token: str,
+    owner: Sessions,
+    key: str,
+    order_id: uuid.UUID | None = None,
+    body: str = "My parcel is lost, please send it again",
 ) -> tuple[AgentResult, Action, int]:
     """The result, the audit row and how many reshipments the order has now."""
     demo = next(d for d in DEMO_CUSTOMERS if d.key == key)
@@ -194,7 +199,7 @@ async def _run_reship(
         order_id = order_id or await session.scalar(
             select(Order.id).where(Order.customer_id == demo.id)
         )
-    ticket, run_id = await _start_run(owner, demo.id)
+    ticket, run_id = await _start_run(owner, demo.id, body)
     llm = FakeLLM(
         [
             triage_step(needs_action=True),
@@ -274,6 +279,22 @@ async def test_a_small_lost_order_is_reshipped_without_a_person(
 
     assert (result.outcome, result.draft_reply) == ("action_executed", reship_reply())
     assert (action.status, action.risk_score, reshipments) == (ActionStatus.EXECUTED, 10, 1)
+
+
+async def test_a_small_lost_order_waits_when_the_customer_wants_money_back(
+    app: ASGIApp, auth_token: str, owner: Sessions
+) -> None:
+    demo = next(d for d in DEMO_CUSTOMERS if d.key == "pro_cancel")
+    order_id = await _small_lost_order(owner, demo.id)
+
+    result, action, reshipments = await _run_reship(
+        app, auth_token, owner, demo.key, order_id, body="Parcel lost, paise wapas karo"
+    )
+
+    assert (result.outcome, action.status) == ("awaiting_approval", ActionStatus.PENDING_APPROVAL)
+    assert action.risk_breakdown is not None
+    assert "customer_asked_for_money_back" in action.risk_breakdown["route_reasons"]
+    assert reshipments == 0
 
 
 async def test_reshipping_a_refunded_order_hands_over_with_the_reason(
