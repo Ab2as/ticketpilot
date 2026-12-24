@@ -14,32 +14,35 @@ from typing import Any
 Event = dict[str, Any]
 
 
+# Never streamed, whatever the event: raw tool data, internal error texts, and the key that
+# identifies an action to the MCP server.
+_HIDDEN = ("data", "error", "idempotency_key")
+
+
 def public_event(event: Event) -> Event:
-    """The event as streamed: no raw tool data, tool errors or customer_id.
+    """The event as streamed: without _HIDDEN, customer_id and other customer details.
 
     Full tool results stay in agent_runs.steps for reviewers. Thoughts and the draft reply
     are still streamed and can mention customer data, so the stream needs auth anyway.
     """
+    public = {k: v for k, v in event.items() if k not in _HIDDEN}
     match event.get("type"):
         case "tool_result":
-            public = {k: v for k, v in event.items() if k not in ("data", "error")}
             data = event.get("data")
             if isinstance(data, dict):
                 public["counts"] = {k: len(v) for k, v in data.items() if isinstance(v, list)}
             return public
-        case "action_dry_run" | "action_executed" | "action_failed":
-            return {k: v for k, v in event.items() if k not in ("data", "error")}
         case "review":
             # Feedback, proposals and drafts that were sent back can quote customer data.
-            return {k: v for k, v in event.items() if k in ("step", "type", "target", "verdict")}
+            return {k: v for k, v in public.items() if k in ("step", "type", "target", "verdict")}
         case "risk_scored":
             # Factor details carry customer data (lifetime value, refund counts).
-            return {k: v for k, v in event.items() if k != "factors"}
+            return {k: v for k, v in public.items() if k != "factors"}
         case "tool_call":
             args = {k: v for k, v in event.get("args", {}).items() if k != "customer_id"}
-            return {**event, "args": args}
+            return {**public, "args": args}
         case _:
-            return event
+            return public
 
 
 @dataclass

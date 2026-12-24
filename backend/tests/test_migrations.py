@@ -14,7 +14,7 @@ from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
 from sqlalchemy import inspect, text
 from sqlalchemy.engine import Connection
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from alembic import command
@@ -35,6 +35,7 @@ EXPECTED_TABLES = {
     "kb_chunks",
     "eval_cases",
     "eval_runs",
+    "demo_sessions",
 }
 
 
@@ -343,6 +344,43 @@ def test_0007_adds_reshipments_with_minimal_writer_grants_and_rolls_back(
     )
     assert statuses == ["lost"]
     assert "error" not in _run_sync(empty_database_url, _action_columns)
+
+
+def _customer_columns(conn: Connection) -> set[str]:
+    return {col["name"] for col in inspect(conn).get_columns("customers")}
+
+
+def _add_visitor(conn: Connection) -> None:
+    conn.execute(
+        text(
+            "WITH s AS (INSERT INTO demo_sessions (token_hash, expires_at) "
+            "VALUES ('h', now()) RETURNING id) "
+            "INSERT INTO customers (name, email, plan, lifetime_value_paise, demo_session_id) "
+            "SELECT 'V', 'v@example.com', 'basic', 0, id FROM s"
+        )
+    )
+    conn.commit()
+
+
+def _remove_visitor(conn: Connection) -> None:
+    conn.execute(text("DELETE FROM customers"))
+    conn.commit()
+
+
+def test_0008_downgrade_is_refused_while_visitor_customers_exist(empty_database_url: str) -> None:
+    cfg = _alembic_config(empty_database_url)
+    command.upgrade(cfg, "0008")
+    _run_sync(empty_database_url, _add_visitor)
+
+    with pytest.raises(DBAPIError, match=r"visitor customers still exist.*app\.demo\.cleanup"):
+        command.downgrade(cfg, "0007")
+    # Nothing was changed: the copies can still be told apart from normal customers.
+    assert "demo_session_id" in _run_sync(empty_database_url, _customer_columns)
+
+    _run_sync(empty_database_url, _remove_visitor)
+    command.downgrade(cfg, "0007")
+    assert "demo_session_id" not in _run_sync(empty_database_url, _customer_columns)
+    assert "demo_sessions" not in _run_sync(empty_database_url, _table_names)
 
 
 def test_negative_order_amount_is_rejected(empty_database_url: str) -> None:

@@ -38,10 +38,11 @@ from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.locks import lock_customer
 from app.models.business import Customer
 from app.models.enums import ActionStatus, ApprovalDecision, CustomerPlan
 from app.models.support import Action, Approval
@@ -441,19 +442,6 @@ async def _find(session: AsyncSession, key: str, *, lock: bool = False) -> Actio
         stmt = stmt.with_for_update()
     action: Action | None = await session.scalar(stmt)
     return action
-
-
-async def lock_customer(session: AsyncSession, customer_id: uuid.UUID) -> None:
-    """Serialize actions and undos per customer. Every path that changes something calls this.
-
-    Transaction-scoped advisory lock, held until the caller commits or rolls back, so one
-    change and its audit row are committed before the next one counts the customer's refunds.
-    LOCK ORDER, the same everywhere so that no two paths can deadlock: customer (this lock),
-    then the action row, then the action's target row.
-    """
-    await session.execute(
-        select(func.pg_advisory_xact_lock(func.hashtextextended(str(customer_id), 0)))
-    )
 
 
 async def _refund_count_changed(

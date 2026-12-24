@@ -29,7 +29,8 @@ from app.agents.mcp_client import McpConfigError, ToolResult
 from app.agents.replies import NEEDS_HUMAN_REPLY, refund_reply, reship_reply
 from app.agents.runner import ToolsFactory
 from app.core.config import Settings
-from app.models.business import Payment
+from app.demo.access import Scope, in_scope
+from app.models.business import Customer, Payment
 from app.models.enums import ActionStatus, ApprovalDecision, TicketStatus
 from app.models.support import Action, AgentRun, Approval, Ticket
 from app.safety.handover import HANDOVER_REASONS, handover_reason_for
@@ -117,7 +118,7 @@ class ApprovalService:
         self._tools_factory = tools_factory
         self._settings = settings
 
-    async def pending(self, limit: int) -> list[PendingAction]:
+    async def pending(self, limit: int, *, scope: Scope) -> list[PendingAction]:
         """Actions that need a person, oldest first: to decide, or to finish a cut-off step.
 
         Cut off means approved but not executed, or changed by the MCP server while the run
@@ -141,8 +142,11 @@ class ApprovalService:
         stmt = (
             select(Action, AgentRun.ticket_id, Approval.edited_params)
             .join(AgentRun, Action.run_id == AgentRun.id)
+            .join(Ticket, AgentRun.ticket_id == Ticket.id)
+            .join(Customer, Ticket.customer_id == Customer.id)
             .outerjoin(Approval, Approval.action_id == Action.id)
             .where(
+                in_scope(scope),
                 Action.tool.in_(ACTION_TOOLS),
                 or_(
                     Action.status.in_([ActionStatus.PENDING_APPROVAL, ActionStatus.APPROVED]),
@@ -176,12 +180,18 @@ class ApprovalService:
         ]
 
     async def approve(
-        self, action_id: uuid.UUID, *, reviewer: str, amount_paise: int | None, note: str | None
+        self,
+        action_id: uuid.UUID,
+        *,
+        scope: Scope,
+        reviewer: str,
+        amount_paise: int | None,
+        note: str | None,
     ) -> ActionOutcome:
         edited = None if amount_paise is None else {"amount_paise": amount_paise}
         decision = ApprovalDecision.APPROVED if edited is None else ApprovalDecision.EDITED
         async with self._sessionmaker() as session:
-            action, run = await _lock(session, action_id)
+            action, run = await _lock(session, action_id, scope)
             if amount_paise is not None and action.tool != REFUND_TOOL:
                 raise InvalidEditError("Only a refund can be approved with a lower amount")
             if amount_paise is not None and amount_paise >= action.params["amount_paise"]:
@@ -200,7 +210,7 @@ class ApprovalService:
         result = None
         if execute:
             result = await self._call("execute_approved_action", {"idempotency_key": key})
-        outcome = await self._settle(action_id)
+        outcome = await self._settle(action_id, scope)
         if outcome.status == ActionStatus.APPROVED:
             raise _unfinished(result)
         if outcome.status != ActionStatus.EXECUTED:
@@ -211,10 +221,10 @@ class ApprovalService:
         return outcome
 
     async def reject(
-        self, action_id: uuid.UUID, *, reviewer: str, note: str | None
+        self, action_id: uuid.UUID, *, scope: Scope, reviewer: str, note: str | None
     ) -> ActionOutcome:
         async with self._sessionmaker() as session:
-            action, run = await _lock(session, action_id)
+            action, run = await _lock(session, action_id, scope)
             if action.status != ActionStatus.PENDING_APPROVAL:
                 raise DecisionConflictError(f"Action is already {action.status}")
             _decide(session, action, ApprovalDecision.REJECTED, reviewer, note, None)
@@ -224,9 +234,9 @@ class ApprovalService:
             _log("action_decided", action, run.ticket_id, decision="rejected")
             return outcome
 
-    async def undo(self, action_id: uuid.UUID, *, reviewer: str) -> ActionOutcome:
+    async def undo(self, action_id: uuid.UUID, *, scope: Scope, reviewer: str) -> ActionOutcome:
         async with self._sessionmaker() as session:
-            action, _ = await _lock(session, action_id)
+            action, _ = await _lock(session, action_id, scope)
             if action.status not in (ActionStatus.EXECUTED, ActionStatus.UNDONE):
                 raise DecisionConflictError(f"Action is {action.status}, not executed")
             key, execute = action.idempotency_key, action.status == ActionStatus.EXECUTED
@@ -235,7 +245,7 @@ class ApprovalService:
         if execute:
             args = {"idempotency_key": key, "requested_by": reviewer}
             result = await self._call("undo_action", args)
-        outcome = await self._settle(action_id, only=ActionStatus.UNDONE)
+        outcome = await self._settle(action_id, scope, only=ActionStatus.UNDONE)
         if outcome.status != ActionStatus.UNDONE:
             refusal = _refusal(result)
             raise DecisionConflictError(refusal) if refusal else _unfinished(result)
@@ -272,6 +282,7 @@ class ApprovalService:
     async def _settle(
         self,
         action_id: uuid.UUID,
+        scope: Scope,
         *,
         only: ActionStatus | None = None,
     ) -> ActionOutcome:
@@ -281,7 +292,7 @@ class ApprovalService:
         happen must not touch the ticket of an action that ran automatically.
         """
         async with self._sessionmaker() as session:
-            action, run = await _lock(session, action_id)
+            action, run = await _lock(session, action_id, scope)
             if only is not None and action.status != only:
                 return _outcome(action, run)
             outcome = await _apply_ending(session, action, run)
@@ -290,12 +301,20 @@ class ApprovalService:
             return outcome
 
 
-async def _lock(session: AsyncSession, action_id: uuid.UUID) -> tuple[Action, AgentRun]:
-    """The action, locked, and its run. Decisions on one action happen one at a time."""
+async def _lock(
+    session: AsyncSession, action_id: uuid.UUID, scope: Scope
+) -> tuple[Action, AgentRun]:
+    """The action, locked, and its run. Decisions on one action happen one at a time.
+
+    An action outside the caller's scope is not found, like one that does not exist.
+    """
     action = await session.scalar(
         select(Action)
-        .where(Action.id == action_id, Action.tool.in_(ACTION_TOOLS))
-        .with_for_update()
+        .join(AgentRun, Action.run_id == AgentRun.id)
+        .join(Ticket, AgentRun.ticket_id == Ticket.id)
+        .join(Customer, Ticket.customer_id == Customer.id)
+        .where(Action.id == action_id, Action.tool.in_(ACTION_TOOLS), in_scope(scope))
+        .with_for_update(of=Action)
     )
     if action is None:
         raise ActionNotFoundError

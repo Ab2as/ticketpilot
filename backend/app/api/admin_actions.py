@@ -1,7 +1,8 @@
 """Admin endpoints: list held refunds and reships, approve, reject, and undo.
 
 Every route needs `Authorization: Bearer <ADMIN_API_TOKEN>` (app/core/admin_auth.py). One
-shared token proves that the caller is an admin, not which one.
+shared token proves that the caller is an admin, not which one. It opens every customer's
+actions and stays on the server; visitors of the public demo use /demo/actions (demo.py).
 """
 
 import uuid
@@ -24,6 +25,7 @@ from app.agents.approvals import (
     PendingAction,
 )
 from app.core.admin_auth import AdminRoute
+from app.demo.access import Operator
 
 router = APIRouter(
     prefix="/admin/actions",
@@ -52,7 +54,11 @@ class _Body(BaseModel):
     reviewer: Reviewer
 
 
-class ApproveIn(_Body):
+class ApproveFields(BaseModel):
+    """What an approval may say, whoever sends it."""
+
+    model_config = ConfigDict(extra="forbid")
+
     amount_paise: int | None = Field(
         default=None,
         strict=True,
@@ -62,6 +68,10 @@ class ApproveIn(_Body):
         "amount.",
     )
     note: Note | None = None
+
+
+class ApproveIn(ApproveFields, _Body):
+    pass
 
 
 class RejectIn(_Body):
@@ -85,7 +95,7 @@ ServiceDep = Annotated[ApprovalService, Depends(get_approval_service)]
 
 
 @contextmanager
-def _http_errors() -> Iterator[None]:
+def http_errors() -> Iterator[None]:
     try:
         yield
     except ActionNotFoundError:
@@ -117,7 +127,7 @@ async def list_pending(
     and is finished by sending the same request again: undo for "undone", else approve with
     the same amount. Neither repeats an action or an undo that was already made.
     """
-    return PendingOut(items=await service.pending(limit))
+    return PendingOut(items=await service.pending(limit, scope=Operator()))
 
 
 @router.post("/{action_id}/approve")
@@ -129,17 +139,23 @@ async def approve_action(
     The action's rules and the risk score are checked again on current data. 409 when that
     refuses it or when it was already decided differently; 503 to retry; 502 to check the logs.
     """
-    with _http_errors():
+    with http_errors():
         return await service.approve(
-            action_id, reviewer=body.reviewer, amount_paise=body.amount_paise, note=body.note
+            action_id,
+            scope=Operator(),
+            reviewer=body.reviewer,
+            amount_paise=body.amount_paise,
+            note=body.note,
         )
 
 
 @router.post("/{action_id}/reject")
 async def reject_action(action_id: uuid.UUID, body: RejectIn, service: ServiceDep) -> ActionOutcome:
     """Reject a refund or a reship. Nothing is executed and the ticket goes to a person."""
-    with _http_errors():
-        return await service.reject(action_id, reviewer=body.reviewer, note=body.note)
+    with http_errors():
+        return await service.reject(
+            action_id, scope=Operator(), reviewer=body.reviewer, note=body.note
+        )
 
 
 @router.post("/{action_id}/undo")
@@ -149,5 +165,5 @@ async def undo_action(action_id: uuid.UUID, body: UndoIn, service: ServiceDep) -
     409 when the payment changed after the refund, or the reshipment has left.
     Undoing twice changes nothing.
     """
-    with _http_errors():
-        return await service.undo(action_id, reviewer=body.reviewer)
+    with http_errors():
+        return await service.undo(action_id, scope=Operator(), reviewer=body.reviewer)

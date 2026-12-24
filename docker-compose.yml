@@ -30,7 +30,7 @@ services:
       # The API refuses to start if this is missing or shorter than 32 characters.
       ADMIN_API_TOKEN: ${ADMIN_API_TOKEN:-}
     ports:
-      # Localhost only: the ticket endpoints have no auth yet (see backend/app/api/tickets.py).
+      # Localhost only: there are no rate limits yet (see backend/app/api/tickets.py).
       - "127.0.0.1:${API_HOST_PORT:-8000}:8000"
     depends_on:
       postgres:

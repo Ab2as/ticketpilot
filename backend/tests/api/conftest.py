@@ -1,11 +1,12 @@
 """Fixtures for API tests: one seeded database per module, the agent with fakes."""
 
-from collections.abc import AsyncIterator, Iterator
+import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager
 from typing import Any
 
 import pytest
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport, AsyncClient, Response
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -17,9 +18,10 @@ from app.agents.events import RunEventBus
 from app.agents.mcp_client import ToolClient
 from app.agents.runner import AgentRunner, ToolsFactory
 from app.api.tickets import get_agent_runner
-from app.core.config import Settings
+from app.core.config import Settings, get_settings
 from app.core.db import get_session
 from app.main import app
+from app.models.support import Action, AgentRun, Ticket
 from tests.agents.fakes import FakeLLM, FakeTools
 from tests.db import migrate, seed, temporary_database
 
@@ -70,24 +72,105 @@ def make_runner(
     )
 
 
+class DemoClient(AsyncClient):
+    """A visitor's browser: keeps the session cookie. customers: their ids by scenario key."""
+
+    customers: dict[str, uuid.UUID]
+
+    def __init__(self) -> None:
+        # https, so that the client sends a Secure cookie back.
+        super().__init__(transport=ASGITransport(app=app), base_url="https://test")
+        self.customers = {}
+
+    async def start_demo(self) -> Response:
+        response = await self.post("/demo/start")
+        assert response.status_code == 201
+        self.customers = {c["key"]: uuid.UUID(c["id"]) for c in response.json()["customers"]}
+        return response
+
+    async def new_ticket(self, **changes: Any) -> Response:
+        ticket = {
+            "customer_id": str(self.customers["duplicate_charge"]),
+            "subject": "Late order",
+            "body": "Where is it?",
+        }
+        return await self.post("/tickets", json=ticket | changes)
+
+
+NewVisitor = Callable[..., Awaitable[DemoClient]]
+
+
 @pytest.fixture
-async def api(sessionmaker: async_sessionmaker[AsyncSession]) -> AsyncIterator[Any]:
-    """Returns use(runner) -> AsyncClient, with the DB session and runner overridden."""
+async def api(sessionmaker: async_sessionmaker[AsyncSession]) -> AsyncIterator[NewVisitor]:
+    """Returns new_visitor(runner) -> DemoClient that has started its own demo."""
 
     async def session_override() -> AsyncIterator[AsyncSession]:
         async with sessionmaker() as session:
             yield session
 
-    clients: list[AsyncClient] = []
+    clients: list[DemoClient] = []
 
-    def use(runner: AgentRunner) -> AsyncClient:
+    async def new_visitor(runner: AgentRunner | None = None) -> DemoClient:
+        runner = runner or make_runner(sessionmaker, FakeLLM([]))
         app.dependency_overrides[get_session] = session_override
         app.dependency_overrides[get_agent_runner] = lambda: runner
-        client = AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
+        app.dependency_overrides[get_settings] = lambda: Settings(
+            database_url="postgresql+asyncpg://unused/unused", env="test"
+        )
+        client = DemoClient()
         clients.append(client)
+        await client.start_demo()
         return client
 
-    yield use
+    yield new_visitor
     for client in clients:
         await client.aclose()
     app.dependency_overrides.clear()
+
+
+async def add_ticket(
+    sessionmaker: async_sessionmaker[AsyncSession], customer_id: uuid.UUID
+) -> uuid.UUID:
+    """A saved ticket without a run."""
+    async with sessionmaker() as session:
+        ticket = Ticket(customer_id=customer_id, subject="s", body="b", status="open")
+        session.add(ticket)
+        await session.commit()
+        return ticket.id
+
+
+async def add_action(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    customer_id: uuid.UUID,
+    status: str = "pending_approval",
+    **run_fields: Any,
+) -> tuple[uuid.UUID, uuid.UUID]:
+    """(ticket_id, action_id) of a refund whose run has finished."""
+    ticket_id = await add_ticket(sessionmaker, customer_id)
+    async with sessionmaker() as session:
+        run = AgentRun(
+            ticket_id=ticket_id,
+            **{
+                "graph_state": {"outcome": "awaiting_approval"},
+                "steps": [],
+                "tokens_in": 0,
+                "tokens_out": 0,
+                "cost_micro_usd": 0,
+                "latency_ms": 0,
+            }
+            | run_fields,
+        )
+        session.add(run)
+        await session.flush()
+        action = Action(
+            run_id=run.id,
+            tool="issue_refund",
+            idempotency_key=f"secret-key-{uuid.uuid4()}",
+            params={"amount_paise": 500, "reason": "model text"},
+            risk_score=40,
+            status=status,
+            error="internal detail",
+        )
+        session.add(action)
+        await session.commit()
+        return ticket_id, action.id
