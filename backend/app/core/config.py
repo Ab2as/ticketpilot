@@ -1,9 +1,13 @@
+import re
 from datetime import datetime
 from functools import lru_cache
+from ipaddress import IPv4Network, IPv6Network
 from typing import Literal
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_ORIGIN = re.compile(r"https?://[a-z0-9.-]+(:[0-9]{1,5})?")
 
 
 class Settings(BaseSettings):
@@ -78,6 +82,23 @@ class Settings(BaseSettings):
     # Hard limit: the graph executes a refund on its own only up to this amount (₹2,000).
     # Larger refunds go to a human.
     agent_auto_refund_cap_paise: int = Field(default=200_000, gt=0)
+
+    # Pages that may act for a visitor (app/demo/origin.py): exact origins, never "*". The default
+    # suits a developer machine; the API does not start with ENV=demo or prod until this is set.
+    allowed_origins: list[str] = ["http://localhost:5173", "http://localhost:8000"]
+    # Networks of the proxies in front of the API. Only they are believed about the caller's IP
+    # (X-Forwarded-For). MUST be set behind CloudFront or any other proxy: otherwise all visitors
+    # have the proxy's IP and share the limits per IP.
+    trusted_proxies: list[IPv4Network | IPv6Network] = []
+
+    @field_validator("allowed_origins")
+    @classmethod
+    def _exact_origins(cls, origins: list[str]) -> list[str]:
+        origins = [origin.lower().removesuffix("/") for origin in origins]
+        for origin in origins:
+            if not _ORIGIN.fullmatch(origin):
+                raise ValueError('an origin looks like https://example.com, and "*" is not allowed')
+        return origins
 
 
 @lru_cache
