@@ -13,6 +13,7 @@ from app.core.config import Settings, get_settings
 from app.core.db import get_session
 from app.demo.access import VisitorDep
 from app.demo.client_ip import ClientIpDep
+from app.demo.origin import check_origin
 from app.demo.sessions import SESSION_COOKIE, start_demo
 
 # Recorded as the reviewer. Visitors have no names, and must not type someone else's.
@@ -54,8 +55,10 @@ async def start(
 ) -> DemoStartOut:
     """A new visitor session with its own copy of the demo customers.
 
-    Calling it again gives a fresh copy and ends the session before it.
+    Calling it again gives a fresh copy and ends the session before it. It does not reset any
+    limit: 429 when one is reached.
     """
+    check_origin(request, settings)
     demo = await start_demo(
         session, old_token=request.cookies.get(SESSION_COOKIE), ip=ip, settings=settings
     )

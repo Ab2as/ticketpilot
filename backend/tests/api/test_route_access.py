@@ -7,7 +7,9 @@ from fastapi import APIRouter, FastAPI
 from fastapi.routing import iter_route_contexts
 from httpx import ASGITransport, AsyncClient
 
+from app.core.config import Settings, get_settings
 from app.main import app
+from tests.api.conftest import ORIGIN
 
 PUBLIC = {
     "/health",
@@ -23,7 +25,13 @@ async def _open_routes(target: FastAPI) -> set[str]:
     """Routes that answer anything but 401 to a caller without credentials."""
     found = set()
     transport = ASGITransport(app=target, raise_app_exceptions=False)
-    async with AsyncClient(transport=transport, base_url="https://test") as client:
+    # From an allowed page, or every visitor route would answer 403 before it looks at the session.
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        database_url="postgresql+asyncpg://unused/unused", allowed_origins=[ORIGIN]
+    )
+    async with AsyncClient(
+        transport=transport, base_url="https://test", headers={"Origin": ORIGIN}
+    ) as client:
         for route in iter_route_contexts(target.routes):
             path, methods = getattr(route, "path", None), getattr(route, "methods", None)
             if path in PUBLIC:
@@ -36,6 +44,7 @@ async def _open_routes(target: FastAPI) -> set[str]:
             for method in methods - {"HEAD"}:
                 if (await client.request(method, url)).status_code != 401:
                     found.add(f"{method} {path}")
+    app.dependency_overrides.clear()
     return found
 
 

@@ -22,10 +22,12 @@ from app.main import app
 from app.models.demo import DemoSession
 from app.models.support import Action, Approval, Ticket
 from tests.agents.fakes import FakeLLM
-from tests.api.conftest import add_action, add_ticket, make_runner
+from tests.api.conftest import ORIGIN, add_action, add_ticket, make_runner
 
 Sessions = async_sessionmaker[AsyncSession]
-SETTINGS = Settings(database_url="postgresql+asyncpg://unused/unused", env="test")
+SETTINGS = Settings(
+    database_url="postgresql+asyncpg://unused/unused", env="test", allowed_origins=[ORIGIN]
+)
 TABLES = (
     "demo_sessions", "customers", "orders", "payments", "shipments", "tickets", "agent_runs",
     "actions", "approvals", "kb_chunks", "eval_cases", "eval_runs",
@@ -255,6 +257,7 @@ async def post_ticket(sessions: Sessions) -> AsyncIterator[Post]:
             transport=ASGITransport(app=app),
             base_url="https://test",
             cookies={SESSION_COOKIE: demo.token},
+            headers={"Origin": ORIGIN},
         ) as client:
             body = {"customer_id": str(_customer(demo)), "subject": "s", "body": "b"}
             return (await client.post("/tickets", json=body)).status_code

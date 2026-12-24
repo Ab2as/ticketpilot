@@ -8,6 +8,9 @@ from fastapi import HTTPException, Request, status
 
 from app.core.config import Settings
 
+# These change nothing, and browsers leave the Origin out of a same-origin GET.
+READING_METHODS = ("GET", "HEAD", "OPTIONS")
+
 
 class OriginConfigError(RuntimeError):
     """The API must not start: it is public and nobody said which pages may use it."""

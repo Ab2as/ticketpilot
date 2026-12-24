@@ -72,8 +72,17 @@ def make_runner(
     )
 
 
+ORIGIN = "https://page.example"
+
+
 def use_settings(**settings: Any) -> None:
-    values = {"env": "test", "trusted_proxies": [], **NO_LIMITS, **settings}
+    values = {
+        "env": "test",
+        "allowed_origins": [ORIGIN],
+        "trusted_proxies": [],
+        **NO_LIMITS,
+        **settings,
+    }
     app.dependency_overrides[get_settings] = lambda: Settings(
         database_url="postgresql+asyncpg://unused/unused", **values
     )
@@ -87,7 +96,9 @@ class DemoClient(AsyncClient):
     def __init__(self, ip: str = "192.0.2.1") -> None:
         # https, so that the client sends a Secure cookie back.
         super().__init__(
-            transport=ASGITransport(app=app, client=(ip, 1234)), base_url="https://test"
+            transport=ASGITransport(app=app, client=(ip, 1234)),
+            base_url="https://test",
+            headers={"Origin": ORIGIN},
         )
         self.customers = {}
 
