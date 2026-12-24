@@ -89,6 +89,8 @@ class Settings(BaseSettings):
     demo_tickets_per_ip_day: int = Field(default=40, ge=1)
     demo_tickets_per_day: int = Field(default=200, ge=1)
     demo_runs_per_visitor: int = Field(default=1, ge=1)
+    # Below demo_runs_total, or one person without a cookie could take every run.
+    demo_runs_per_ip: int = Field(default=1, ge=1)
     demo_runs_total: int = Field(default=2, ge=1)
     demo_starts_per_ip_hour: int = Field(default=5, ge=1)
     demo_starts_per_ip_day: int = Field(default=10, ge=1)

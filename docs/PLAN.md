@@ -288,7 +288,7 @@ The plan takes 6 weeks at about 10–12 hours a week alongside your job. Everyth
 - [ ] Live agent view that renders streamed steps
 - [ ] Admin dashboard: approval queue, audit log with Undo, metrics
   - The approval screen shows side by side: the ticket text, the item names in the proposed order, the customer's other open orders and every approval reason
-- [x] Limits per visitor, per IP and per day (200 tickets), one agent run per visitor and two overall, five minutes per run
+- [x] Limits per visitor, per IP and per day (200 tickets), one agent run per visitor and per IP, two overall, five minutes per run
 
 **Week 5 — Evals, tracing, self-improvement**
 

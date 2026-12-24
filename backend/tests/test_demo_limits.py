@@ -84,6 +84,7 @@ def test_the_defaults() -> None:
         "demo_tickets_per_ip_day": 40,
         "demo_tickets_per_day": 200,
         "demo_runs_per_visitor": 1,
+        "demo_runs_per_ip": 1,
         "demo_runs_total": 2,
         "demo_starts_per_ip_hour": 5,
         "demo_starts_per_ip_day": 10,
@@ -129,6 +130,7 @@ async def test_ticket_windows(
         ("demo_tickets_per_visitor_hour", "other visitor"),
         ("demo_runs_per_visitor", "other visitor"),
         ("demo_tickets_per_ip_hour", "other ip"),
+        ("demo_runs_per_ip", "other ip"),
         ("demo_tickets_per_ip_day", "other ip"),
         ("demo_tickets_per_day", None),
         ("demo_runs_total", None),
@@ -154,7 +156,11 @@ async def test_whom_a_ticket_limit_counts(
 
 @pytest.mark.parametrize(
     ("limit", "reason"),
-    [("demo_runs_per_visitor", "run_in_progress"), ("demo_runs_total", "demo_busy")],
+    [
+        ("demo_runs_per_visitor", "run_in_progress"),
+        ("demo_runs_per_ip", "ip_limit"),
+        ("demo_runs_total", "demo_busy"),
+    ],
 )
 async def test_a_run_holds_its_slot_until_it_is_released(
     sessions: Sessions, limit: str, reason: str
@@ -178,6 +184,23 @@ async def test_the_longest_wait_is_the_one_reported(sessions: Sessions) -> None:
     await _ticket(sessions, settings, demo)
 
     assert (await _refused(_ticket(sessions, settings, demo))).reason == "daily_limit"
+
+
+async def test_one_person_without_a_cookie_cannot_take_every_run(sessions: Sessions) -> None:
+    """With the default limits: two visitors of one IP, and then somebody else."""
+    settings = Settings(database_url="postgresql+asyncpg://unused/unused", _env_file=None)  # type: ignore[call-arg]
+    first, second = await _start(sessions, settings), await _start(sessions, settings)
+    await _ticket(sessions, settings, first)
+
+    refused = await _refused(_ticket(sessions, settings, second))
+    assert refused.reason == "ip_limit"
+    # Not "many requests": it may be the first ticket of somebody in the same office.
+    assert refused.message == limits.NETWORK_RUN_MESSAGE
+    # Their own ticket is the better explanation, when there is one.
+    assert (await _refused(_ticket(sessions, settings, first))).reason == "run_in_progress"
+
+    other = await _start(sessions, settings, ip="192.0.2.2")
+    await _ticket(sessions, settings, other, ip="192.0.2.2")
 
 
 async def test_a_refused_ticket_is_not_counted(sessions: Sessions) -> None:
@@ -288,6 +311,7 @@ async def _all_at_once(attempt: Attempt) -> tuple[int, set[str]]:
         ("demo_tickets_per_ip_day", 3, "ip_limit"),
         ("demo_tickets_per_day", 3, "daily_limit"),
         ("demo_runs_per_visitor", 1, "run_in_progress"),
+        ("demo_runs_per_ip", 1, "ip_limit"),
         ("demo_runs_total", 2, "demo_busy"),
     ],
 )

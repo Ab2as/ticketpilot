@@ -38,7 +38,7 @@ Over a limit the answer is 429 with `Retry-After` (seconds) and a body the page 
 | `reason` | Limit (default) |
 | --- | --- |
 | `visitor_limit` | 10 tickets per visitor per hour, or 3 open streams per visitor |
-| `ip_limit` | 5 demo starts per IP per hour and 10 per day; 20 tickets per hour and 40 per day |
+| `ip_limit` | 5 demo starts per IP per hour and 10 per day; 20 tickets per hour and 40 per day; 1 agent run at a time |
 | `run_in_progress` | 1 agent run at a time per visitor |
 | `demo_busy` | 2 agent runs at a time and 200 active visitors, for everyone together |
 | `daily_limit` | 200 tickets per day, for everyone together |

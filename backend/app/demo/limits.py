@@ -35,15 +35,19 @@ MESSAGES: dict[LimitReason, str] = {
     "demo_busy": "The demo is busy right now. Please try again in a little while.",
     "daily_limit": "The demo has reached its limit for today. Please come back tomorrow.",
 }
+# For ip_limit when the wait is short: somebody else on the same network has a run going.
+NETWORK_RUN_MESSAGE = (
+    "Another ticket from your network is still being worked on. Please try again in a moment."
+)
 
 
 class LimitExceededError(Exception):
     """Answered with 429 (app/main.py). retry_after is in seconds."""
 
-    def __init__(self, reason: LimitReason, wait: timedelta) -> None:
+    def __init__(self, reason: LimitReason, wait: timedelta, message: str = "") -> None:
         super().__init__(reason)
         self.reason = reason
-        self.message = MESSAGES[reason]
+        self.message = message or MESSAGES[reason]
         self.retry_after = max(1, math.ceil(wait.total_seconds()))
 
 
@@ -69,10 +73,10 @@ async def _full_until(
     return found
 
 
-def _refuse(waits: list[tuple[LimitReason, timedelta]]) -> None:
+def _refuse(waits: list[LimitExceededError]) -> None:
     """Report the longest wait: after a shorter one the request would only be refused again."""
     if waits:
-        raise LimitExceededError(*max(waits, key=lambda wait: wait[1]))
+        raise max(waits, key=lambda wait: wait.retry_after)
 
 
 async def _window_waits(
@@ -80,13 +84,13 @@ async def _window_waits(
     now: datetime,
     kind: DemoUsageKind,
     windows: list[tuple[LimitReason, int, timedelta, list[ColumnElement[bool]]]],
-) -> list[tuple[LimitReason, timedelta]]:
-    waits: list[tuple[LimitReason, timedelta]] = []
+) -> list[LimitExceededError]:
+    waits = []
     for reason, limit, window, whose in windows:
         inside = (DemoUsage.kind == kind.value, DemoUsage.created_at > now - window)
         oldest = await _full_until(session, DemoUsage.created_at, limit, *inside, *whose)
         if oldest is not None:
-            waits.append((reason, oldest + window - now))
+            waits.append(LimitExceededError(reason, oldest + window - now))
     return waits
 
 
@@ -118,7 +122,7 @@ async def reserve_start(
     live = DemoSession.expires_at > now
     ends = await _full_until(session, DemoSession.expires_at, settings.demo_active_visitors, live)
     if ends is not None:
-        waits.append(("demo_busy", ends - now))
+        waits.append(LimitExceededError("demo_busy", ends - now))
     _refuse(waits)
     session.add(
         DemoUsage(kind=DemoUsageKind.START.value, visitor_id=visitor_id, ip=ip, created_at=now)
@@ -153,13 +157,14 @@ async def reserve_ticket(
         ],
     )
     running = DemoUsage.slot_expires_at > now  # not for a finished run: its slot is empty
-    slots: list[tuple[LimitReason, int, list[ColumnElement[bool]]]] = [
-        ("run_in_progress", settings.demo_runs_per_visitor, visitor),
-        ("demo_busy", settings.demo_runs_total, []),
+    slots: list[tuple[LimitReason, int, list[ColumnElement[bool]], str]] = [
+        ("run_in_progress", settings.demo_runs_per_visitor, visitor, ""),
+        ("ip_limit", settings.demo_runs_per_ip, address, NETWORK_RUN_MESSAGE),
+        ("demo_busy", settings.demo_runs_total, [], ""),
     ]
-    for reason, limit, whose in slots:
+    for reason, limit, whose, message in slots:
         if await _full_until(session, DemoUsage.slot_expires_at, limit, running, *whose):
-            waits.append((reason, RUN_RETRY_AFTER))
+            waits.append(LimitExceededError(reason, RUN_RETRY_AFTER, message))
     _refuse(waits)
     session.add(
         DemoUsage(
