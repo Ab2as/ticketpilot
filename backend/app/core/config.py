@@ -72,6 +72,9 @@ class Settings(BaseSettings):
     agent_max_steps: int = Field(default=6, ge=1, le=20)
     agent_max_retries: int = Field(default=2, ge=0, le=5)
     agent_retry_backoff_seconds: float = Field(default=0.5, ge=0)
+    # Total time for one run, checked between steps: a step that has begun is finished, so a
+    # refund is never cut off. After it a person takes the ticket.
+    agent_run_time_limit_seconds: float = Field(default=300, gt=0)
     # Hard limit: the graph executes a refund on its own only up to this amount (₹2,000).
     # Larger refunds go to a human.
     agent_auto_refund_cap_paise: int = Field(default=200_000, gt=0)

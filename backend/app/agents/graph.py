@@ -38,7 +38,8 @@ import asyncio
 import json
 import uuid
 from collections.abc import Awaitable, Callable
-from typing import Any, Literal, TypedDict
+from time import monotonic
+from typing import Any, Literal, Protocol, TypedDict
 
 from langgraph.errors import GraphRecursionError
 from langgraph.graph import END, StateGraph
@@ -138,6 +139,10 @@ class _State(TypedDict):
     reason: str | None
 
 
+class Node(Protocol):
+    async def __call__(self, state: _State) -> dict[str, Any]: ...
+
+
 async def _no_emit(event: dict[str, Any]) -> None:
     return None
 
@@ -178,6 +183,10 @@ def _build_graph(
 ) -> Any:
     retries = settings.agent_max_retries
     backoff = settings.agent_retry_backoff_seconds
+    deadline = monotonic() + settings.agent_run_time_limit_seconds
+
+    def out_of_time() -> bool:
+        return monotonic() >= deadline
 
     async def record(state: _State, event: dict[str, Any]) -> list[dict[str, Any]]:
         event = {"step": state["llm_calls"], **event}
@@ -193,6 +202,19 @@ def _build_graph(
             "draft_reply": NEEDS_HUMAN_REPLY,
             "reason": reason,
         }
+
+    def in_time(node: Node) -> Node:
+        """The node, unless the run's time is up: then a person takes over.
+
+        Only checked between steps, so a step that has begun, above all a write, is finished.
+        """
+
+        async def checked(state: _State) -> dict[str, Any]:
+            if out_of_time():
+                return await needs_human(state, "time_limit")
+            return await node(state)
+
+        return checked
 
     async def await_approval(state: _State) -> dict[str, Any]:
         reason = "risk_needs_approval"
@@ -526,6 +548,8 @@ def _build_graph(
         if assessment.route == "approval":
             return {**update, **(await await_approval(state))}
 
+        if out_of_time():
+            return {**update, **(await needs_human(state, "time_limit"))}
         state, executed = await attempt(state, dry_run=False)
         if executed is None:
             return {**update, **(await needs_human(state, "tool_unavailable"))}
@@ -569,10 +593,10 @@ def _build_graph(
     graph = StateGraph(_State)
     graph.add_node("triage", triage)
     graph.add_node("start", start)
-    graph.add_node("agent", agent)
-    graph.add_node("tools", call_tool)
-    graph.add_node("review", review)
-    graph.add_node("act", act)
+    graph.add_node("agent", in_time(agent))
+    graph.add_node("tools", in_time(call_tool))
+    graph.add_node("review", in_time(review))
+    graph.add_node("act", in_time(act))
     graph.set_entry_point("triage")
     graph.add_conditional_edges("triage", route, ["start", END])
     graph.add_edge("start", "agent")
