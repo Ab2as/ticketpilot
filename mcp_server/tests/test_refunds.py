@@ -199,7 +199,7 @@ async def _record_risk(
             "refunds_and_reships_last_30_days": refunds,
         }
         return await actions.record_risk(
-            session, RecordRiskInput(**(fields | overrides)), auto_cap_paise=cap
+            session, RecordRiskInput(**(fields | overrides)), now=ANCHOR, auto_cap_paise=cap
         )
 
 

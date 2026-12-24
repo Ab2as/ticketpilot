@@ -38,6 +38,7 @@ def _demo_input(key: str) -> RiskInput:
         )
         > 1,
         wants_money_back=False,
+        has_other_orders=False,
     )
 
 
@@ -51,6 +52,7 @@ def _input(**overrides: Any) -> RiskInput:
         "previously_refunded_paise": 0,
         "auto_rule_met": True,
         "wants_money_back": False,
+        "has_other_orders": False,
     }
     return RiskInput(**(fields | overrides))
 
@@ -134,12 +136,7 @@ def test_amount_tiers(amount: int, points: int) -> None:
     ],
 )
 def test_route_boundaries(score: int, route: str) -> None:
-    assert (
-        route_action("issue_refund", score, 1_000, CAP, auto_rule_met=True, wants_money_back=False)[
-            0
-        ]
-        == route
-    )
+    assert route_action("issue_refund", score, 1_000, CAP, auto_rule_met=True)[0] == route
 
 
 @pytest.mark.parametrize(
@@ -152,9 +149,7 @@ def test_route_boundaries(score: int, route: str) -> None:
     ],
 )
 def test_auto_refund_cap_never_runs_automatically(score: int, amount: int, route: str) -> None:
-    result_route, reasons = route_action(
-        "issue_refund", score, amount, CAP, auto_rule_met=True, wants_money_back=False
-    )
+    result_route, reasons = route_action("issue_refund", score, amount, CAP, auto_rule_met=True)
 
     assert result_route == route
     if amount > CAP and route == "approval":
@@ -163,9 +158,7 @@ def test_auto_refund_cap_never_runs_automatically(score: int, amount: int, route
 
 @pytest.mark.parametrize(("score", "route"), [(0, "approval"), (50, "approval"), (71, "blocked")])
 def test_only_a_confirmed_duplicate_runs_automatically(score: int, route: str) -> None:
-    result_route, reasons = route_action(
-        "issue_refund", score, 1_000, CAP, auto_rule_met=False, wants_money_back=False
-    )
+    result_route, reasons = route_action("issue_refund", score, 1_000, CAP, auto_rule_met=False)
 
     assert result_route == route
     if route == "approval":
@@ -250,3 +243,29 @@ def test_wanting_money_back_never_lowers_a_blocked_route() -> None:
     )
 
     assert assess(risky, auto_cap_paise=CAP).route == "blocked"
+
+
+def test_another_order_holds_a_reship_but_not_a_refund() -> None:
+    reship = assess(_reship(has_other_orders=True), auto_cap_paise=CAP)
+    refund = assess(_input(has_other_orders=True), auto_cap_paise=CAP)
+
+    assert (reship.route, reship.route_reasons) == ("approval", ["customer_has_other_orders"])
+    assert (refund.route, refund.route_reasons) == ("auto", [])
+
+
+def test_every_reason_for_a_person_is_listed() -> None:
+    risky = _reship(
+        amount_paise=CAP + 1,
+        refunds_and_reships_last_30_days=3,
+        auto_rule_met=False,
+        wants_money_back=True,
+        has_other_orders=True,
+    )
+
+    assert assess(risky, auto_cap_paise=CAP).route_reasons == [
+        "score_needs_approval",
+        "above_auto_refund_cap",
+        "not_confirmed_lost",
+        "customer_asked_for_money_back",
+        "customer_has_other_orders",
+    ]

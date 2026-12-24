@@ -135,6 +135,23 @@ async def _current_shipment_statuses(
     return {order_id: ShipmentStatus(status) for order_id, status in rows}
 
 
+async def _fully_refunded(session: AsyncSession, order_ids: list[uuid.UUID]) -> set[uuid.UUID]:
+    """The orders whose charges were all returned in full. Failed and pending ones took no money."""
+    rows = await session.scalars(
+        select(Payment.order_id)
+        .where(
+            Payment.order_id.in_(order_ids),
+            Payment.status.in_((*_CHARGED_STATUSES, PaymentStatus.REFUNDED.value)),
+        )
+        .group_by(Payment.order_id)
+        .having(
+            func.sum(Payment.amount_paise) > 0,
+            func.sum(Payment.refunded_amount_paise) >= func.sum(Payment.amount_paise),
+        )
+    )
+    return set(rows)
+
+
 async def get_customer(
     session: AsyncSession, params: GetCustomerInput, *, now: datetime
 ) -> CustomerOut:
@@ -179,6 +196,7 @@ async def get_orders(session: AsyncSession, params: GetOrdersInput) -> OrdersOut
         )
     ).all()
     shipments = await _current_shipment_statuses(session, [o.id for o in orders])
+    refunded = await _fully_refunded(session, [o.id for o in orders])
     return OrdersOut(
         customer_id=params.customer_id,
         orders=[
@@ -190,6 +208,7 @@ async def get_orders(session: AsyncSession, params: GetOrdersInput) -> OrdersOut
                 created_at=o.created_at,
                 shipped_at=o.shipped_at,
                 shipment_status=shipments.get(o.id),
+                fully_refunded=o.id in refunded,
             )
             for o in orders
         ],

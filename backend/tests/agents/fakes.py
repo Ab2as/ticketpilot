@@ -188,7 +188,13 @@ def reship_tools(
     dry: dict[str, Any] | None = None, execute: dict[str, Any] | None = None, **kwargs: Any
 ) -> RefundTools:
     """Like RefundTools, for reship_order: by default a lost order of 500 paise."""
-    dry_run = {"ok": True, "amount_paise": 500, "confirmed_lost": True, **(dry or {})}
+    dry_run = {
+        "ok": True,
+        "amount_paise": 500,
+        "confirmed_lost": True,
+        "has_other_orders": False,
+        **(dry or {}),
+    }
     executed = {"ok": True, "reshipment_id": "66666666-6666-4666-8666-666666666666"}
     return RefundTools(
         dry_run=ToolResult(ok=True, data=dry_run),

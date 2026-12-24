@@ -5,7 +5,8 @@ the seed anchor, so refunds_last_30_days counts exactly as in the demo. Own data
 """
 
 import uuid
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from typing import Any
 
 import httpx2
 import pytest
@@ -15,10 +16,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from starlette.types import ASGIApp
 
 from app.agents.graph import AgentResult, TicketContext, run_resolver
-from app.agents.mcp_client import McpToolClient
+from app.agents.mcp_client import McpToolClient, ToolResult
 from app.agents.replies import NEEDS_HUMAN_REPLY, reship_reply
 from app.core.config import Settings
-from app.models.business import Order, Payment, Shipment
+from app.models.business import Customer, Order, Payment, Shipment
 from app.models.enums import ActionStatus, PaymentStatus
 from app.models.support import Action, AgentRun, Ticket
 from seed.data import ANCHOR, DEMO_CUSTOMERS
@@ -31,6 +32,7 @@ from tests.agents.fakes import (
     triage_step,
 )
 from tests.db import migrate, seed, temporary_database
+from ticketpilot_mcp import reships
 from ticketpilot_mcp.db import create_read_only_engine, create_write_engine
 from ticketpilot_mcp.kb_search import FullTextKbSearcher
 from ticketpilot_mcp.server import build_app, build_server
@@ -185,21 +187,25 @@ async def test_a_small_low_risk_refund_without_a_duplicate_charge_waits_for_a_pe
     assert payment.refunded_amount_paise == 0
 
 
+def _demo_id(key: str) -> uuid.UUID:
+    return next(d.id for d in DEMO_CUSTOMERS if d.key == key)
+
+
 async def _run_reship(
     app: ASGIApp,
     auth_token: str,
     owner: Sessions,
-    key: str,
+    customer_id: uuid.UUID,
     order_id: uuid.UUID | None = None,
     body: str = "My parcel is lost, please send it again",
+    after_scoring: Callable[[], Awaitable[None]] | None = None,
 ) -> tuple[AgentResult, Action, int]:
     """The result, the audit row and how many reshipments the order has now."""
-    demo = next(d for d in DEMO_CUSTOMERS if d.key == key)
     async with owner() as session:
         order_id = order_id or await session.scalar(
-            select(Order.id).where(Order.customer_id == demo.id)
+            select(Order.id).where(Order.customer_id == customer_id)
         )
-    ticket, run_id = await _start_run(owner, demo.id, body)
+    ticket, run_id = await _start_run(owner, customer_id, body)
     llm = FakeLLM(
         [
             triage_step(needs_action=True),
@@ -215,8 +221,18 @@ async def _run_reship(
     client = McpToolClient(
         URL, SecretStr(auth_token), timeout_seconds=10, transport=httpx2.ASGITransport(app=app)
     )
-    async with client as tools:
-        result = await run_resolver(ticket, llm=llm, tools=tools, settings=settings, run_id=run_id)
+
+    class Tools:
+        async def call(self, name: str, args: dict[str, Any]) -> ToolResult:
+            answer = await client.call(name, args)
+            if name == "record_risk" and after_scoring is not None:
+                await after_scoring()
+            return answer
+
+    async with client:
+        result = await run_resolver(
+            ticket, llm=llm, tools=Tools(), settings=settings, run_id=run_id
+        )
     async with owner() as session:
         action = await session.scalar(select(Action).where(Action.run_id == run_id))
         reshipments = await session.scalar(
@@ -242,7 +258,7 @@ async def _run_reship(
 async def test_demo_reships_wait_for_a_person(
     app: ASGIApp, auth_token: str, owner: Sessions, key: str, score: int, reasons: list[str]
 ) -> None:
-    result, action, reshipments = await _run_reship(app, auth_token, owner, key)
+    result, action, reshipments = await _run_reship(app, auth_token, owner, _demo_id(key))
 
     assert result.outcome == "awaiting_approval"
     assert (action.status, action.risk_score) == (ActionStatus.PENDING_APPROVAL, score)
@@ -272,13 +288,79 @@ async def _small_lost_order(owner: Sessions, customer_id: uuid.UUID) -> uuid.UUI
 async def test_a_small_lost_order_is_reshipped_without_a_person(
     app: ASGIApp, auth_token: str, owner: Sessions
 ) -> None:
-    demo = next(d for d in DEMO_CUSTOMERS if d.key == "pro_cancel")
-    order_id = await _small_lost_order(owner, demo.id)
+    customer_id = await _new_customer(owner)
+    order_id = await _small_lost_order(owner, customer_id)
 
-    result, action, reshipments = await _run_reship(app, auth_token, owner, demo.key, order_id)
+    result, action, reshipments = await _run_reship(app, auth_token, owner, customer_id, order_id)
 
     assert (result.outcome, result.draft_reply) == ("action_executed", reship_reply())
     assert (action.status, action.risk_score, reshipments) == (ActionStatus.EXECUTED, 10, 1)
+
+
+async def _new_customer(owner: Sessions) -> uuid.UUID:
+    async with owner() as session:
+        customer = Customer(
+            name="T",
+            email=f"{uuid.uuid4().hex}@example.com",
+            plan="pro",
+            lifetime_value_paise=10**9,
+        )
+        session.add(customer)
+        await session.commit()
+        return customer.id
+
+
+async def _place_order(owner: Sessions, customer_id: uuid.UUID, status: str) -> None:
+    async with owner() as session:
+        session.add(
+            Order(
+                customer_id=customer_id,
+                status=status,
+                items=[],
+                amount_paise=69_900,
+                created_at=ANCHOR,
+            )
+        )
+        await session.commit()
+
+
+async def test_a_lost_order_beside_another_one_waits_for_a_person(
+    app: ASGIApp, auth_token: str, owner: Sessions
+) -> None:
+    """The model asked for a reship of the lost order; the customer may mean the other one."""
+    customer_id = await _new_customer(owner)
+    order_id = await _small_lost_order(owner, customer_id)
+    await _place_order(owner, customer_id, "shipped")
+
+    result, action, reshipments = await _run_reship(
+        app, auth_token, owner, customer_id, order_id, body="The new one has not come, resend it"
+    )
+
+    assert result.outcome == "awaiting_approval"
+    assert action.risk_breakdown is not None
+    assert action.risk_breakdown["route_reasons"] == ["customer_has_other_orders"]
+    assert (action.status, reshipments) == (ActionStatus.PENDING_APPROVAL, 0)
+
+
+async def test_an_order_placed_between_scoring_and_execution_sends_it_to_a_person(
+    app: ASGIApp, auth_token: str, owner: Sessions
+) -> None:
+    customer_id = await _new_customer(owner)
+    order_id = await _small_lost_order(owner, customer_id)
+
+    result, action, reshipments = await _run_reship(
+        app,
+        auth_token,
+        owner,
+        customer_id,
+        order_id,
+        after_scoring=lambda: _place_order(owner, customer_id, "paid"),
+    )
+
+    assert (result.outcome, result.reason) == ("needs_human", "action_failed")
+    assert result.draft_reply == NEEDS_HUMAN_REPLY
+    assert (action.status, action.error) == (ActionStatus.FAILED, reships.NO_LONGER_AUTO)
+    assert reshipments == 0
 
 
 async def test_a_small_lost_order_waits_when_the_customer_wants_money_back(
@@ -288,7 +370,7 @@ async def test_a_small_lost_order_waits_when_the_customer_wants_money_back(
     order_id = await _small_lost_order(owner, demo.id)
 
     result, action, reshipments = await _run_reship(
-        app, auth_token, owner, demo.key, order_id, body="Parcel lost, paise wapas karo"
+        app, auth_token, owner, demo.id, order_id, body="Parcel lost, paise wapas karo"
     )
 
     assert (result.outcome, action.status) == ("awaiting_approval", ActionStatus.PENDING_APPROVAL)
@@ -310,7 +392,7 @@ async def test_reshipping_a_refunded_order_hands_over_with_the_reason(
         )
         await session.commit()
 
-    result, action, reshipments = await _run_reship(app, auth_token, owner, demo.key, order_id)
+    result, action, reshipments = await _run_reship(app, auth_token, owner, demo.id, order_id)
 
     assert (result.outcome, result.reason) == ("needs_human", "order_already_refunded")
     assert result.draft_reply == NEEDS_HUMAN_REPLY

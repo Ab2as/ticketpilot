@@ -21,6 +21,7 @@ from ticketpilot_mcp.kinds import (
     ActionInput,
     ActionKind,
     ActionResultOut,
+    AutoFacts,
     Reason,
 )
 from ticketpilot_mcp.order_rules import has_active_reship, person_refused
@@ -80,10 +81,15 @@ class RefundKind(ActionKind[IssueRefundInput, RefundResultOut, Payment]):
             return ORDER_RESHIPPED
         return _rule_violation(target, params.amount_paise)
 
-    async def auto_rule_met(
-        self, session: AsyncSession, target: Payment | None, params: IssueRefundInput
-    ) -> bool:
-        return await is_confirmed_duplicate(session, target, params.amount_paise)
+    async def auto_facts(
+        self,
+        session: AsyncSession,
+        target: Payment | None,
+        params: IssueRefundInput,
+        *,
+        now: datetime,
+    ) -> AutoFacts:
+        return AutoFacts(await is_confirmed_duplicate(session, target, params.amount_paise))
 
     def amount_paise(self, target: Payment, params: IssueRefundInput) -> int:
         return params.amount_paise
@@ -124,8 +130,8 @@ class RefundKind(ActionKind[IssueRefundInput, RefundResultOut, Payment]):
             error=error,
         )
 
-    def with_auto_rule(self, result: RefundResultOut, met: bool) -> RefundResultOut:
-        return result.model_copy(update={"confirmed_duplicate": met})
+    def with_auto_facts(self, result: RefundResultOut, facts: AutoFacts) -> RefundResultOut:
+        return result.model_copy(update={"confirmed_duplicate": facts.owed})
 
     async def executed_result(
         self, session: AsyncSession, action: Action, params: IssueRefundInput

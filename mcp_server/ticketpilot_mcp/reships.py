@@ -1,7 +1,9 @@
 """reship_order: when an order may be sent again, the new shipment and how to cancel it.
 
 Only an order whose own shipment data says "lost" is reshipped automatically (and, as for every
-action, only within the cap and below the approval threshold). "delayed" always needs a person;
+action, only within the cap and below the approval threshold), and only when the customer has no
+other open or recent order: a ticket does not say which order it is about, and the model can pick
+the wrong one. "delayed" always needs a person;
 any other status is refused, for people too. The order's amount counts as the reship's amount.
 """
 
@@ -22,17 +24,29 @@ from ticketpilot_mcp.kinds import (
     ActionInput,
     ActionKind,
     ActionResultOut,
+    AutoFacts,
     Reason,
 )
-from ticketpilot_mcp.order_rules import has_active_reship, has_refund, person_refused
+from ticketpilot_mcp.order_rules import (
+    has_active_reship,
+    has_other_orders,
+    has_refund,
+    person_refused,
+)
 from ticketpilot_mcp.repository import ORDER_NOT_FOUND, current_shipment
 from ticketpilot_mcp.schemas import OrderId
 
 ORDER_NOT_SHIPPED = "only an order that is on its way can be reshipped"
 NOT_LOST_OR_DELAYED = "the shipment is not lost or delayed, so the order cannot be reshipped"
 FAILED_AT_EXECUTION = "the order changed after the dry run; it was not reshipped"
-AUTO_NEEDS_LOST = "route 'auto' is only allowed for a lost shipment, and not after a person said no"
-NOT_LOST_ANYMORE = "the shipment is no longer lost; it was not reshipped and it needs a person"
+AUTO_NEEDS_LOST = (
+    "route 'auto' is only allowed for a lost shipment of a customer without another open or recent "
+    "order, and not after a person said no"
+)
+NO_LONGER_AUTO = (
+    "the shipment is no longer lost or the customer now has another open or recent order; it was "
+    "not reshipped and it needs a person"
+)
 NOT_EDITABLE = "a reship can only be approved as proposed or rejected"
 ALREADY_ON_ITS_WAY = "the reshipment has already left, so it cannot be cancelled"
 
@@ -48,8 +62,9 @@ class ReshipResultOut(ActionResultOut):
     order_id: uuid.UUID
     # The order's amount; None when the order is not visible.
     amount_paise: int | None = None
-    # Set by the dry run only: whether this may run without a person.
+    # Set by the dry run only. It may run without a person if lost and there are no others.
     confirmed_lost: bool | None = None
+    has_other_orders: bool | None = None
     # The new shipment, once executed.
     reshipment_id: uuid.UUID | None = None
 
@@ -66,7 +81,7 @@ class ReshipKind(ActionKind[ReshipOrderInput, ReshipResultOut, OrderShipment]):
     input_model = ReshipOrderInput
     result_model = ReshipResultOut
     auto_not_allowed = AUTO_NEEDS_LOST
-    auto_no_longer_allowed = NOT_LOST_ANYMORE
+    auto_no_longer_allowed = NO_LONGER_AUTO
     failed_at_execution = FAILED_AT_EXECUTION
 
     async def load(
@@ -97,14 +112,20 @@ class ReshipKind(ActionKind[ReshipOrderInput, ReshipResultOut, OrderShipment]):
             return NOT_LOST_OR_DELAYED
         return None
 
-    async def auto_rule_met(
-        self, session: AsyncSession, target: OrderShipment | None, params: ReshipOrderInput
-    ) -> bool:
-        return (
-            target is not None
-            and target.shipment is not None
-            and target.shipment.status == ShipmentStatus.LOST
-            and not await person_refused(session, target.order.id)
+    async def auto_facts(
+        self,
+        session: AsyncSession,
+        target: OrderShipment | None,
+        params: ReshipOrderInput,
+        *,
+        now: datetime,
+    ) -> AutoFacts:
+        if target is None or target.shipment is None:
+            return AutoFacts(owed=False)
+        lost = target.shipment.status == ShipmentStatus.LOST
+        return AutoFacts(
+            owed=lost and not await person_refused(session, target.order.id),
+            has_other_orders=await has_other_orders(session, target.order, now=now),
         )
 
     def amount_paise(self, target: OrderShipment, params: ReshipOrderInput) -> int:
@@ -136,8 +157,10 @@ class ReshipKind(ActionKind[ReshipOrderInput, ReshipResultOut, OrderShipment]):
             error=error,
         )
 
-    def with_auto_rule(self, result: ReshipResultOut, met: bool) -> ReshipResultOut:
-        return result.model_copy(update={"confirmed_lost": met})
+    def with_auto_facts(self, result: ReshipResultOut, facts: AutoFacts) -> ReshipResultOut:
+        return result.model_copy(
+            update={"confirmed_lost": facts.owed, "has_other_orders": facts.has_other_orders}
+        )
 
     async def executed_result(
         self, session: AsyncSession, action: Action, params: ReshipOrderInput

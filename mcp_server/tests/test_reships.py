@@ -82,6 +82,7 @@ async def _order(
     status: str = "shipped",
     charges: int = 1,
     customer_id: uuid.UUID | None = None,
+    placed: datetime = ANCHOR - timedelta(days=60),
 ) -> OrderCase:
     async with owner() as session:
         if customer_id is None:
@@ -94,7 +95,13 @@ async def _order(
             session.add(customer)
             await session.flush()
             customer_id = customer.id
-        order = Order(customer_id=customer_id, status=status, items=[], amount_paise=amount)
+        order = Order(
+            customer_id=customer_id,
+            status=status,
+            items=[],
+            amount_paise=amount,
+            created_at=placed,
+        )
         session.add(order)
         await session.flush()
         payments = [
@@ -117,7 +124,8 @@ async def _order(
                 )
             )
         await session.flush()
-        order_id, payment_id = order.id, payments[0].id
+        order_id = order.id
+        payment_id = payments[0].id if payments else uuid.uuid4()
         run_id = await _new_run(session, customer_id)
     return OrderCase(customer_id, order_id, payment_id, run_id)
 
@@ -138,6 +146,15 @@ def _params(case: OrderCase, **overrides: Any) -> ReshipOrderInput:
         "dry_run": True,
     }
     return ReshipOrderInput(**(fields | overrides))
+
+
+async def _finish(owner: Sessions, case: OrderCase) -> None:
+    """The order has arrived, so it is no longer one the customer may be asking about."""
+    async with owner() as session:
+        await session.execute(
+            update(Order).where(Order.id == case.order_id).values(status="delivered")
+        )
+        await session.commit()
 
 
 async def _call(
@@ -467,16 +484,147 @@ async def test_the_database_allows_one_active_reshipment_per_order(owner: Sessio
             await session.commit()
 
 
+# --- other orders the customer may mean -------------------------------------------------------
+
+
+async def _reships_automatically(writer: Sessions, case: OrderCase) -> bool:
+    """Whether the lost order may run without a person; checks that both places agree."""
+    dry = await _call(writer, case, dry_run=True)
+    assert dry.ok and dry.confirmed_lost is True  # a person can approve it either way
+    if dry.has_other_orders:
+        with pytest.raises(ToolError, match=reships.AUTO_NEEDS_LOST):
+            await _score(writer, case)
+        return False
+    await _score(writer, case)
+    return True
+
+
+@pytest.mark.parametrize(
+    ("status", "age", "automatic"),
+    [
+        *((s, timedelta(days=300), False) for s in ("pending", "paid", "shipped")),
+        *((s, timedelta(days=31), True) for s in ("delivered", "cancelled", "returned")),
+        # The edge of the 30 days, on the clock that risk scoring uses.
+        ("delivered", timedelta(days=30, microseconds=1), True),
+        ("delivered", timedelta(days=30), False),
+        ("delivered", timedelta(0), False),
+        ("delivered", timedelta(days=-20), False),  # after a pinned clock: recent
+    ],
+)
+async def test_another_open_or_recent_order_needs_a_person(
+    owner: Sessions, writer: Sessions, status: str, age: timedelta, automatic: bool
+) -> None:
+    case = await _order(owner)
+    await _order(owner, None, status=status, customer_id=case.customer_id, placed=ANCHOR - age)
+
+    assert await _reships_automatically(writer, case) is automatic
+
+
+async def test_the_lost_order_itself_and_other_customers_do_not_count(
+    owner: Sessions, writer: Sessions
+) -> None:
+    await _order(owner, placed=ANCHOR)
+    case = await _order(owner, placed=ANCHOR)
+
+    assert await _reships_automatically(writer, case)
+
+
+async def test_an_order_placed_after_scoring_stops_the_automatic_reship(
+    owner: Sessions, writer: Sessions
+) -> None:
+    case = await _order(owner)
+    assert await _reships_automatically(writer, case)
+    await _order(owner, None, status="paid", customer_id=case.customer_id, placed=ANCHOR)
+
+    result = await _call(writer, case, dry_run=False)
+
+    assert not result.ok and result.error == reships.NO_LONGER_AUTO
+    assert await _status(owner, case) == ActionStatus.FAILED
+    assert len(await _shipments(owner, case)) == 1
+
+
+async def test_a_person_can_approve_a_reship_beside_another_order(
+    owner: Sessions, writer: Sessions
+) -> None:
+    case = await _order(owner)
+    await _order(owner, "in_transit", customer_id=case.customer_id)
+    await _held(owner, writer, case)
+
+    assert (await _execute_approved(writer, case)).ok
+
+    [action] = await _actions_for(owner, case.key)
+    assert action.risk_breakdown is not None
+    assert action.risk_breakdown["route_reasons"] == ["customer_has_other_orders"]
+
+
+# --- get_orders: fully_refunded --------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("payments", "expected"),
+    [
+        ([], False),
+        ([("succeeded", 0)], False),
+        ([("partially_refunded", 400)], False),
+        ([("refunded", AMOUNT)], True),
+        # A duplicate charge given back: the customer still paid once for the lost order.
+        ([("succeeded", 0), ("refunded", AMOUNT)], False),
+        ([("refunded", AMOUNT), ("refunded", AMOUNT)], True),
+        # Money that was never taken does not count.
+        ([("refunded", AMOUNT), ("failed", 0)], True),
+        ([("refunded", AMOUNT), ("pending", 0)], True),
+        ([("failed", 0)], False),
+    ],
+)
+async def test_fully_refunded_means_everything_paid_was_returned(
+    owner: Sessions, payments: list[tuple[str, int]], expected: bool
+) -> None:
+    case = await _order(owner, charges=0)
+    other = await _order(owner, charges=0, customer_id=case.customer_id)
+    async with owner() as session:
+        # A free order: nothing was paid, so nothing can have been returned.
+        session.add(
+            Payment(
+                order_id=other.order_id,
+                amount_paise=0,
+                status="succeeded",
+                gateway_ref=uuid.uuid4().hex,
+            )
+        )
+        for status, refunded in payments:
+            session.add(
+                Payment(
+                    order_id=case.order_id,
+                    amount_paise=AMOUNT,
+                    status=status,
+                    refunded_amount_paise=refunded,
+                    refunded_at=ANCHOR if refunded else None,
+                    gateway_ref=uuid.uuid4().hex,
+                )
+            )
+        await session.commit()
+        shown = await repository.get_orders(session, GetOrdersInput(customer_id=case.customer_id))
+
+    assert {o.id: o.fully_refunded for o in shown.orders} == {
+        case.order_id: expected,
+        other.order_id: False,
+    }
+
+
 # --- the 30-day history ----------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("first", ["refund", "reship"])
-@pytest.mark.parametrize("second", ["refund", "reship"])
+# Not reship and reship: with two lost orders neither runs automatically (see "other orders").
+@pytest.mark.parametrize(
+    ("first", "second"), [("refund", "refund"), ("refund", "reship"), ("reship", "refund")]
+)
 async def test_either_kind_makes_the_score_of_the_other_out_of_date(
     owner: Sessions, writer: Sessions, first: str, second: str
 ) -> None:
-    one = await _order(owner, charges=2)
-    two = await _order(owner, charges=2, customer_id=one.customer_id)
+    # A reship needs the customer's other order to be finished.
+    status = {"refund": "delivered", "reship": "shipped"}
+    one = await _order(owner, charges=2, status=status[first])
+    two = await _order(owner, charges=2, status=status[second], customer_id=one.customer_id)
     for case, kind in ((one, first), (two, second)):
         if kind == "refund":
             await _refund(writer, case, dry_run=True)
@@ -524,7 +672,9 @@ async def test_an_approved_reship_is_rescored_with_earlier_reships(
 ) -> None:
     held = await _order(owner, "delayed")
     await _held(owner, writer, held)
-    await _reship(writer, await _order(owner, customer_id=held.customer_id))
+    other = await _order(owner, customer_id=held.customer_id)
+    await _held(owner, writer, other)
+    assert (await _execute_approved(writer, other)).ok
 
     assert (await _execute_approved(writer, held)).ok
 
@@ -578,6 +728,7 @@ async def test_a_no_on_one_order_does_not_affect_another(owner: Sessions, writer
     case = await _order(owner)
     await _reship(writer, case)
     await _undo(writer, case)
+    await _finish(owner, case)
 
     other = await _order(owner, customer_id=case.customer_id)
 
