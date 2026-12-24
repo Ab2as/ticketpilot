@@ -26,8 +26,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.agents.approvals import ACTION_TOOLS
 from app.agents.events import public_event
 from app.agents.runner import AgentRunner
+from app.core.config import Settings, get_settings
 from app.core.db import get_session
 from app.demo.access import VisitorDep, find_ticket, in_scope, lock_own_customer
+from app.demo.client_ip import ClientIpDep
+from app.demo.limits import reserve_ticket
 from app.models.business import Customer
 from app.models.enums import ActionStatus, TicketCategory, TicketPriority, TicketStatus
 from app.models.support import Action, AgentRun, Ticket
@@ -37,6 +40,7 @@ router = APIRouter(prefix="/tickets", tags=["tickets"])
 Subject = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]
 Body = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=5000)]
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
+SettingsDep = Annotated[Settings, Depends(get_settings)]
 
 
 class CreateTicketIn(BaseModel):
@@ -96,14 +100,21 @@ async def create_ticket(
     visitor: VisitorDep,
     session: SessionDep,
     runner: RunnerDep,
+    settings: SettingsDep,
+    ip: ClientIpDep,
     background: BackgroundTasks,
 ) -> CreateTicketOut:
-    """Only for one of the visitor's own demo customers."""
+    """Only for one of the visitor's own demo customers. 429 when a limit is reached."""
     customer_id = await lock_own_customer(session, visitor, payload.customer_id)
     if customer_id is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Customer not found")
 
+    ticket_id = uuid.uuid4()
+    await reserve_ticket(
+        session, settings, session_id=visitor.session_id, ip=ip, ticket_id=ticket_id
+    )
     ticket = Ticket(
+        id=ticket_id,
         customer_id=customer_id,
         subject=payload.subject,
         body=payload.body,

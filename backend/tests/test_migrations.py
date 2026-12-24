@@ -36,6 +36,7 @@ EXPECTED_TABLES = {
     "eval_cases",
     "eval_runs",
     "demo_sessions",
+    "demo_usage",
 }
 
 
@@ -381,6 +382,34 @@ def test_0008_downgrade_is_refused_while_visitor_customers_exist(empty_database_
     command.downgrade(cfg, "0007")
     assert "demo_session_id" not in _run_sync(empty_database_url, _customer_columns)
     assert "demo_sessions" not in _run_sync(empty_database_url, _table_names)
+
+
+def _visitor_ids(conn: Connection) -> list[Any]:
+    return list(conn.execute(text("SELECT visitor_id FROM demo_sessions")).scalars())
+
+
+def test_0009_makes_each_existing_session_its_own_visitor_and_rolls_back(
+    empty_database_url: str,
+) -> None:
+    cfg = _alembic_config(empty_database_url)
+    command.upgrade(cfg, "0008")
+
+    def _add_sessions(conn: Connection) -> None:
+        for token in ("a", "b"):
+            conn.execute(
+                text("INSERT INTO demo_sessions (token_hash, expires_at) VALUES (:t, now())"),
+                {"t": token},
+            )
+        conn.commit()
+
+    _run_sync(empty_database_url, _add_sessions)
+    command.upgrade(cfg, "0009")
+    ids = _run_sync(empty_database_url, _visitor_ids)
+    assert len(set(ids)) == 2 and None not in ids
+
+    command.downgrade(cfg, "0008")
+    assert "demo_usage" not in _run_sync(empty_database_url, _table_names)
+    command.upgrade(cfg, "0009")
 
 
 def test_negative_order_amount_is_rejected(empty_database_url: str) -> None:

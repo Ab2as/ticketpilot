@@ -1,7 +1,8 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, status
+from fastapi.responses import JSONResponse
 
 from app.agents.approvals import ApprovalService
 from app.agents.events import RunEventBus
@@ -14,6 +15,7 @@ from app.core.admin_auth import require_admin_token
 from app.core.config import get_settings
 from app.core.db import get_sessionmaker
 from app.core.llm import get_llm_provider
+from app.demo.limits import LimitExceededError
 
 
 @asynccontextmanager
@@ -41,3 +43,12 @@ app.include_router(health_router)
 app.include_router(demo_router)
 app.include_router(tickets_router)
 app.include_router(admin_actions_router)
+
+
+@app.exception_handler(LimitExceededError)
+async def limit_exceeded(request: Request, exc: LimitExceededError) -> JSONResponse:
+    return JSONResponse(
+        {"detail": exc.message, "reason": exc.reason},
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        headers={"Retry-After": str(exc.retry_after)},
+    )

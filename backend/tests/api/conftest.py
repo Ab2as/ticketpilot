@@ -24,6 +24,7 @@ from app.main import app
 from app.models.support import Action, AgentRun, Ticket
 from tests.agents.fakes import FakeLLM, FakeTools
 from tests.db import migrate, seed, temporary_database
+from tests.limits import NO_LIMITS
 
 
 @pytest.fixture(scope="module")
@@ -59,16 +60,22 @@ def make_runner(
     llm: FakeLLM,
     tools_factory: ToolsFactory | None = None,
     bus: RunEventBus | None = None,
+    **settings: Any,
 ) -> AgentRunner:
-    settings = Settings(
-        database_url="postgresql+asyncpg://unused/unused", agent_retry_backoff_seconds=0
-    )
+    values = {"agent_retry_backoff_seconds": 0, **settings}
     return AgentRunner(
         sessionmaker=sessionmaker,
         llm=llm,
         tools_factory=tools_factory or fake_tools_factory(FakeTools()),
-        settings=settings,
+        settings=Settings(database_url="postgresql+asyncpg://unused/unused", **values),
         bus=bus or RunEventBus(),
+    )
+
+
+def use_settings(**settings: Any) -> None:
+    values = {"env": "test", "trusted_proxies": [], **NO_LIMITS, **settings}
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        database_url="postgresql+asyncpg://unused/unused", **values
     )
 
 
@@ -77,9 +84,11 @@ class DemoClient(AsyncClient):
 
     customers: dict[str, uuid.UUID]
 
-    def __init__(self) -> None:
+    def __init__(self, ip: str = "192.0.2.1") -> None:
         # https, so that the client sends a Secure cookie back.
-        super().__init__(transport=ASGITransport(app=app), base_url="https://test")
+        super().__init__(
+            transport=ASGITransport(app=app, client=(ip, 1234)), base_url="https://test"
+        )
         self.customers = {}
 
     async def start_demo(self) -> Response:
@@ -102,7 +111,10 @@ NewVisitor = Callable[..., Awaitable[DemoClient]]
 
 @pytest.fixture
 async def api(sessionmaker: async_sessionmaker[AsyncSession]) -> AsyncIterator[NewVisitor]:
-    """Returns new_visitor(runner) -> DemoClient that has started its own demo."""
+    """Returns new_visitor(runner) -> DemoClient that has started its own demo.
+
+    settings: for the whole app, for example a limit; without them no limit is in the way.
+    """
 
     async def session_override() -> AsyncIterator[AsyncSession]:
         async with sessionmaker() as session:
@@ -110,14 +122,14 @@ async def api(sessionmaker: async_sessionmaker[AsyncSession]) -> AsyncIterator[N
 
     clients: list[DemoClient] = []
 
-    async def new_visitor(runner: AgentRunner | None = None) -> DemoClient:
+    async def new_visitor(
+        runner: AgentRunner | None = None, ip: str = "192.0.2.1", **settings: Any
+    ) -> DemoClient:
         runner = runner or make_runner(sessionmaker, FakeLLM([]))
         app.dependency_overrides[get_session] = session_override
         app.dependency_overrides[get_agent_runner] = lambda: runner
-        app.dependency_overrides[get_settings] = lambda: Settings(
-            database_url="postgresql+asyncpg://unused/unused", env="test"
-        )
-        client = DemoClient()
+        use_settings(**settings)
+        client = DemoClient(ip)
         clients.append(client)
         await client.start_demo()
         return client

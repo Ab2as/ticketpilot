@@ -13,6 +13,7 @@ from sqlalchemy import text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.api.tickets import get_agent_runner
+from app.core.config import Settings, get_settings
 from app.core.db import get_session
 from app.demo import cleanup
 from app.demo.access import Visitor, lock_own_customer
@@ -24,6 +25,7 @@ from tests.agents.fakes import FakeLLM
 from tests.api.conftest import add_action, add_ticket, make_runner
 
 Sessions = async_sessionmaker[AsyncSession]
+SETTINGS = Settings(database_url="postgresql+asyncpg://unused/unused", env="test")
 TABLES = (
     "demo_sessions", "customers", "orders", "payments", "shipments", "tickets", "agent_runs",
     "actions", "approvals", "kb_chunks", "eval_cases", "eval_runs",
@@ -47,7 +49,7 @@ async def _snapshot(sessions: Sessions) -> dict[str, list[str]]:
 
 async def _visitor(sessions: Sessions, *, expired: bool = False) -> NewDemo:
     async with sessions() as session:
-        demo = await start_demo(session, old_token=None)
+        demo = await start_demo(session, old_token=None, ip="192.0.2.1", settings=SETTINGS)
         if expired:
             await session.execute(
                 update(DemoSession)
@@ -119,7 +121,7 @@ async def test_removes_everything_of_expired_visitors_and_nothing_else(sessions:
 async def test_a_restarted_demo_is_removed_at_once(sessions: Sessions) -> None:
     old = await _visitor(sessions)
     async with sessions() as session:
-        new = await start_demo(session, old_token=old.token)
+        new = await start_demo(session, old_token=old.token, ip="192.0.2.1", settings=SETTINGS)
 
     assert (await _cleanup(sessions)).deleted == 1
 
@@ -246,6 +248,7 @@ async def post_ticket(sessions: Sessions) -> AsyncIterator[Post]:
 
     app.dependency_overrides[get_session] = session_override
     app.dependency_overrides[get_agent_runner] = lambda: make_runner(sessions, FakeLLM([]))
+    app.dependency_overrides[get_settings] = lambda: SETTINGS
 
     async def post(demo: NewDemo) -> int:
         async with AsyncClient(

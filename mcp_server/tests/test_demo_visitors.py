@@ -64,6 +64,11 @@ class Demo:
         self._settings = Settings(
             database_url="postgresql+asyncpg://unused/unused",
             env="test",
+            demo_tickets_per_visitor_hour=100,
+            demo_tickets_per_ip_hour=100,
+            demo_tickets_per_ip_day=100,
+            demo_starts_per_ip_hour=100,
+            demo_starts_per_ip_day=100,
             agent_retry_backoff_seconds=0,
         )
 

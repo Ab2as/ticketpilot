@@ -83,6 +83,21 @@ class Settings(BaseSettings):
     # Larger refunds go to a human.
     agent_auto_refund_cap_paise: int = Field(default=200_000, gt=0)
 
+    # Limits of the public demo (app/demo/limits.py). Hours and days are rolling windows.
+    demo_tickets_per_visitor_hour: int = Field(default=10, ge=1)
+    demo_tickets_per_ip_hour: int = Field(default=20, ge=1)
+    demo_tickets_per_ip_day: int = Field(default=40, ge=1)
+    demo_tickets_per_day: int = Field(default=200, ge=1)
+    demo_runs_per_visitor: int = Field(default=1, ge=1)
+    demo_runs_total: int = Field(default=2, ge=1)
+    demo_starts_per_ip_hour: int = Field(default=5, ge=1)
+    demo_starts_per_ip_day: int = Field(default=10, ge=1)
+    demo_active_visitors: int = Field(default=200, ge=1)
+    demo_streams_per_visitor: int = Field(default=3, ge=1)
+    demo_session_hours: int = Field(default=4, ge=1)
+    # A running agent renews its slot; after a crash the slot is free again this much later.
+    demo_run_slot_seconds: float = Field(default=120, gt=0)
+
     # Pages that may act for a visitor (app/demo/origin.py): exact origins, never "*". The default
     # suits a developer machine; the API does not start with ENV=demo or prod until this is set.
     allowed_origins: list[str] = ["http://localhost:5173", "http://localhost:8000"]

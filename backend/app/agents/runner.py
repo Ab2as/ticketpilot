@@ -1,12 +1,13 @@
 """Runs the resolver for one ticket, streams its steps and saves the run in agent_runs."""
 
+import asyncio
 import json
 import logging
 import time
 import traceback
 import uuid
-from collections.abc import Callable
-from contextlib import AbstractAsyncContextManager
+from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
 
@@ -18,6 +19,7 @@ from app.agents.mcp_client import McpConfigError, McpToolClient, ToolClient, Too
 from app.agents.replies import NEEDS_HUMAN_REPLY
 from app.core.config import Settings
 from app.core.llm import LLMProvider
+from app.demo.limits import release_slot, renew_slot
 from app.models.enums import TicketStatus
 from app.models.support import AgentRun, Ticket
 
@@ -101,13 +103,14 @@ class AgentRunner:
         started = time.perf_counter()
         _log("agent_run_started", ticket_id, run_id)
         try:
-            try:
-                result = await self._resolve(ticket_id, run_id)
-            except Exception as exc:
-                # A bug, not an LLM/tool failure (those are handled in the graph). The run is
-                # still saved and the ticket goes to a human.
-                _log_exception("agent_run_crashed", ticket_id, run_id, exc)
-                result = _handover("internal_error")
+            async with self._slot_kept(ticket_id, run_id):
+                try:
+                    result = await self._resolve(ticket_id, run_id)
+                except Exception as exc:
+                    # A bug, not an LLM/tool failure (those are handled in the graph). The run is
+                    # still saved and the ticket goes to a human.
+                    _log_exception("agent_run_crashed", ticket_id, run_id, exc)
+                    result = _handover("internal_error")
             latency_ms = round((time.perf_counter() - started) * 1000)
             try:
                 await self._save(ticket_id, run_id, result, latency_ms)
@@ -138,6 +141,33 @@ class AgentRunner:
             )
         finally:
             await self.bus.close(ticket_id)
+
+    @asynccontextmanager
+    async def _slot_kept(self, ticket_id: uuid.UUID, run_id: uuid.UUID) -> AsyncIterator[None]:
+        """Renew the run's slot while it is going (app/demo/limits.py).
+
+        Not for longer than twice the time limit, which is far more than the last step may take:
+        a run that is stuck all the same must not hold its slot forever.
+        """
+        settings = self._settings
+        until = time.monotonic() + 2 * settings.agent_run_time_limit_seconds
+
+        async def renew() -> None:
+            while time.monotonic() < until:
+                await asyncio.sleep(settings.demo_run_slot_seconds / 4)
+                try:
+                    async with self._sessionmaker() as session:
+                        await renew_slot(session, settings, ticket_id)
+                        await session.commit()
+                except Exception as exc:
+                    _log_exception("agent_slot_renewal_failed", ticket_id, run_id, exc)
+
+        renewing = asyncio.create_task(renew())
+        try:
+            yield
+        finally:
+            renewing.cancel()
+            await asyncio.gather(renewing, return_exceptions=True)
 
     async def _resolve(self, ticket_id: uuid.UUID, run_id: uuid.UUID) -> AgentResult:
         async with self._sessionmaker() as session:
@@ -189,6 +219,8 @@ class AgentRunner:
         self, ticket_id: uuid.UUID, run_id: uuid.UUID, result: AgentResult, latency_ms: int
     ) -> None:
         async with self._sessionmaker() as session:
+            # With the run, so the slot of a run that could not be saved expires instead.
+            await release_slot(session, ticket_id)
             # Usually saved at run start; missing when the run crashed before that.
             run = await session.get(AgentRun, run_id)
             if run is None:
