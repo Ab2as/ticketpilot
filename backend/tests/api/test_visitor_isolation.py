@@ -250,6 +250,31 @@ async def test_a_replayed_stream_ends_with_the_fields_of_a_live_one(
     assert (done["outcome"], done["draft_reply"]) == ("replied", "Hi")
 
 
+@pytest.mark.parametrize(
+    "event_type",
+    [
+        "tool_result", "tool_rejected", "proposal_rejected", "action_proposed", "action_dry_run",
+        "action_executed", "action_failed", "risk_scored", "a type added later",
+    ],
+)  # fmt: skip
+async def test_no_streamed_event_shows_errors_tool_data_or_idempotency_keys(
+    visitors: tuple[DemoClient, DemoClient], sessionmaker: Sessions, event_type: str
+) -> None:
+    client, _ = visitors
+    hidden = {"error": "SECRET", "data": {"x": "SECRET"}, "idempotency_key": "SECRET"}
+    ticket_id, _ = await add_action(
+        sessionmaker,
+        client.customers[CUSTOMER],
+        steps=[{"step": 1, "type": event_type, "tool": "issue_refund", **hidden}],
+    )
+
+    response = await client.get(f"/tickets/{ticket_id}/stream")
+
+    assert f"event: {event_type}" in response.text  # the step itself is still shown
+    assert "SECRET" not in response.text
+    assert not any(f'"{name}"' in response.text for name in hidden)
+
+
 # --- database connections --------------------------------------------------------------------
 
 
