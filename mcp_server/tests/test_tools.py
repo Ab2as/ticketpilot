@@ -255,6 +255,35 @@ async def test_get_orders_respects_limit(client: Client, demo: dict[str, DemoCus
     assert len(data["orders"]) == 2
 
 
+@pytest.mark.parametrize("tool", ["orders", "payments"])
+@pytest.mark.parametrize(("limit", "has_more"), [(5, True), (6, False), (7, False)])
+async def test_a_list_says_when_older_ones_were_left_out(
+    client: Client, demo: dict[str, DemoCustomer], tool: str, limit: int, has_more: bool
+) -> None:
+    """This customer has six orders with one payment each; only the oldest is not refunded."""
+    customer_id = str(demo["many_refunds"].id)
+
+    data = await call_ok(client, f"get_{tool}", customer_id=customer_id, limit=limit)
+
+    assert len(data[tool]) == min(limit, 6)
+    assert data["has_more"] is has_more
+    # Long results are cut at the end before the model reads them.
+    assert list(data).index("has_more") < list(data).index(tool)
+
+
+async def test_get_payments_has_more_is_about_the_order_asked_for(
+    client: Client, demo: dict[str, DemoCustomer]
+) -> None:
+    customer = demo["many_refunds"]
+    order_id = await first_order_id(client, customer)
+
+    data = await call_ok(
+        client, "get_payments", customer_id=str(customer.id), order_id=order_id, limit=1
+    )
+
+    assert data["has_more"] is False
+
+
 @pytest.mark.parametrize("limit", [0, 51])
 async def test_get_orders_rejects_out_of_range_limit(
     client: Client, demo: dict[str, DemoCustomer], limit: int

@@ -5,7 +5,7 @@ from typing import Any
 import pytest
 
 from app.models.enums import ShipmentStatus, TicketCategory
-from app.safety.evidence import missing_evidence, shows_shipment_problem
+from app.safety.evidence import missing_evidence, shows_all_refunded, shows_shipment_problem
 
 
 def _result(tool: str, data: Any = None, ok: bool = True) -> dict[str, Any]:
@@ -121,3 +121,55 @@ def test_the_newest_order_not_shipped_yet_is_delivery_evidence(
 
     assert missing == (None if enough else "get_shipment")
     assert missing_evidence(TicketCategory.BILLING_ISSUE, steps) == "get_payments"
+
+
+def _call(tool: str, **args: Any) -> dict[str, Any]:
+    return {"type": "tool_call", "tool": tool, "args": args}
+
+
+def _payment(status: str) -> dict[str, Any]:
+    return {"id": "p", "order_id": "o", "status": status}
+
+
+def _payments(*statuses: str, has_more: bool = False) -> dict[str, Any]:
+    listed = [_payment(status) for status in statuses]
+    return _result("get_payments", {"has_more": has_more, "payments": listed})
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [
+        [_payments("refunded")],
+        [_call("get_payments", limit=50), _payments("refunded")],
+        # Neither took any money.
+        [_payments("refunded", "failed", "pending")],
+        [_payments("refunded", has_more=True), _payments("refunded", "refunded")],
+    ],
+)
+def test_a_complete_list_of_refunded_payments_shows_all_refunded(
+    steps: list[dict[str, Any]],
+) -> None:
+    assert shows_all_refunded(steps)
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [
+        [],
+        [_payments()],
+        [_payments("failed")],
+        [_payments("refunded", "succeeded")],
+        [_payments("refunded", "partially_refunded")],
+        # A later, narrower look does not make the open payment go away.
+        [_payments("refunded", "succeeded"), _payments("refunded")],
+        [_payments("refunded", has_more=True)],
+        # Complete, but only for the one order that was asked for.
+        [_call("get_payments", order_id="o", limit=1), _payments("refunded")],
+        [_result("get_payments", {"payments": [_payment("refunded")]})],
+        [_result("get_payments", {"has_more": False, "payments": "x"})],
+        [_result("get_orders", {"orders": [{"id": "o", "fully_refunded": True}]})],
+        [{**_payments("refunded"), "ok": False}],
+    ],
+)
+def test_an_open_payment_or_an_incomplete_list_does_not(steps: list[dict[str, Any]]) -> None:
+    assert not shows_all_refunded(steps)

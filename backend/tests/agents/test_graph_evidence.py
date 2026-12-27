@@ -223,6 +223,68 @@ async def test_the_shipment_rule_is_for_delivery_tickets() -> None:
     assert (await _run(llm, get_shipment=_shipment("lost"))).outcome == "replied"
 
 
+# --- a reply that says the money was already returned ---
+
+ALL_REFUNDED = "I checked your orders, and all of them were returned and fully refunded."
+
+
+def _payments(*statuses: str, has_more: bool = False) -> ToolResult:
+    payments = [{"id": str(n), "status": status} for n, status in enumerate(statuses)]
+    return ToolResult(ok=True, data={"has_more": has_more, "payments": payments})
+
+
+@pytest.mark.parametrize("category", ["billing_issue", "account_access"])
+@pytest.mark.parametrize(
+    "payments",
+    [_payments("refunded", "succeeded"), _payments("refunded", has_more=True)],
+    ids=["open payment", "incomplete list"],
+)
+async def test_a_wrong_already_refunded_reply_goes_to_a_person(
+    category: str, payments: ToolResult
+) -> None:
+    """The model saw the open payment, missed it twice, and the reviewer would have approved."""
+    wrong = reply_step(ALL_REFUNDED)
+    llm = FakeLLM([triage_step(category), tool_step("get_payments"), wrong, wrong])
+
+    result = await _run(llm, get_payments=payments)
+
+    assert (result.outcome, result.reason) == ("needs_human", "reply_wrongly_says_refunded")
+    assert result.draft_reply == NEEDS_HUMAN_REPLY
+    assert "review" not in _types(result)
+
+
+async def test_after_being_sent_back_the_model_can_correct_the_refund_claim() -> None:
+    llm = FakeLLM(
+        [
+            triage_step("billing_issue"),
+            tool_step("get_payments"),
+            reply_step(ALL_REFUNDED),
+            reply_step(REPLY),
+            review_step(),
+        ]
+    )
+
+    result = await _run(llm, get_payments=_payments("refunded", "succeeded"))
+
+    assert "get_payments" in llm.calls[3][-1].content
+    assert (result.outcome, result.draft_reply) == ("replied", REPLY)
+
+
+async def test_a_true_already_refunded_reply_is_sent() -> None:
+    llm = FakeLLM(
+        [
+            triage_step("billing_issue"),
+            tool_step("get_payments"),
+            reply_step(ALL_REFUNDED),
+            review_step(),
+        ]
+    )
+
+    result = await _run(llm, get_payments=_payments("refunded", "refunded"))
+
+    assert (result.outcome, result.draft_reply) == ("replied", ALL_REFUNDED)
+
+
 # --- rule 4: money back ---
 
 

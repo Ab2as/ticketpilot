@@ -97,6 +97,8 @@ class OrderOut(BaseModel):
 
 class OrdersOut(BaseModel):
     customer_id: uuid.UUID
+    # Before the list: the agent cuts long results at the end.
+    has_more: bool = Field(description="Older orders exist that limit left out.")
     orders: list[OrderOut]
 
 
@@ -115,6 +117,7 @@ class PaymentOut(BaseModel):
 
 class PaymentsOut(BaseModel):
     customer_id: uuid.UUID
+    has_more: bool = Field(description="Older payments exist that limit left out.")
     payments: list[PaymentOut]
 
 

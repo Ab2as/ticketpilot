@@ -93,6 +93,15 @@ SHIPMENT_PROBLEM_FEEDBACK = (
 )
 
 
+WRONGLY_REFUNDED_FEEDBACK = (
+    "Your reply was not sent: it says that the customer was already refunded, but the tool "
+    "results do not show that for all their payments. Call get_payments without order_id and "
+    "with limit 100, and look for a payment that is not refunded. If one is the payment the "
+    "ticket is about, do what the ticket asks for, or say what you found and that a teammate "
+    "will look into it."
+)
+
+
 def ticket_message(subject: str, body: str, category: str | None = None) -> str:
     """The customer's ticket, fenced so the model treats it as data.
 
