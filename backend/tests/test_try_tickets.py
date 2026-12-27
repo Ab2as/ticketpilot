@@ -190,7 +190,9 @@ async def test_the_script_is_not_stopped_by_the_limits_of_the_demo(migrated_url:
     async def tools() -> AsyncIterator[FakeTools]:
         yield FakeTools()
 
-    for case in try_tickets.CASES[:6]:  # one more than an IP may start in an hour
+    # A ticket that a reply may close: the others ask for a refund or a reship.
+    [case] = try_tickets.select_cases(["return policy"])
+    for _ in range(6):  # one more than an IP may start in an hour
         llm = FakeLLM([triage_step(), reply_step("Hello."), review_step()])
         row = await try_tickets.run_case(
             case, settings=_settings(migrated_url), llm=llm, tools_factory=tools

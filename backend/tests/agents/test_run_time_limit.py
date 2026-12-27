@@ -67,8 +67,9 @@ class SlowRefund(RefundTools):
 
 
 async def _run(llm: FakeLLM, tools: FakeTools) -> AgentResult:
+    # Does not ask for a refund, so that a reply may end the run (test_graph_evidence.py).
     ticket = TicketContext(
-        ticket_id=uuid.uuid4(), customer_id=uuid.uuid4(), subject="Charged twice", body="Refund me"
+        ticket_id=uuid.uuid4(), customer_id=uuid.uuid4(), subject="Question", body="Charged twice?"
     )
     settings = Settings(
         database_url="postgresql+asyncpg://unused/unused",
