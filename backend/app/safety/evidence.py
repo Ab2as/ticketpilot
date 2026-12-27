@@ -1,13 +1,13 @@
 """What a reply must rest on, checked in code before the reviewer sees it.
 
-Pure code over the steps of a run. Both rules only send a reply back or hand the ticket to a
+Pure code over the steps of a run. The rules only send a reply back or hand the ticket to a
 person. The triage category is a model's answer, so it may add one of these checks but never
 replaces another.
 """
 
 from typing import Any
 
-from app.models.enums import OrderStatus, ShipmentStatus, TicketCategory
+from app.models.enums import OrderStatus, PaymentStatus, ShipmentStatus, TicketCategory
 
 EVIDENCE_TOOLS: dict[TicketCategory, str] = {
     TicketCategory.DELIVERY_ISSUE: "get_shipment",
@@ -17,6 +17,7 @@ EVIDENCE_TOOLS: dict[TicketCategory, str] = {
 # What get_orders of the MCP server uses when the model gives no limit.
 DEFAULT_ORDER_LIMIT = 10
 _NOT_SHIPPED = (OrderStatus.PENDING.value, OrderStatus.PAID.value)
+_NOT_CHARGED = (PaymentStatus.FAILED.value, PaymentStatus.PENDING.value)
 _PROBLEMS = (ShipmentStatus.LOST.value, ShipmentStatus.DELAYED.value)
 
 
@@ -65,6 +66,30 @@ def shows_shipment_problem(steps: list[dict[str, Any]]) -> bool:
     shipments = [(o.get("id"), o.get("shipment_status")) for o in orders]
     shipments += [(s.get("order_id"), s.get("status")) for s in _results("get_shipment", steps)]
     return any(status in _PROBLEMS and order not in settled for order, status in shipments)
+
+
+def shows_all_refunded(steps: list[dict[str, Any]]) -> bool:
+    """Whether the run proves that the customer has no payment left that was not refunded.
+
+    A reply does not say in a checkable way which order it means, and the model may have looked
+    at the wrong one. So it takes a complete list for the customer, not for one order, and no
+    open payment in any result. Failed and pending payments took no money and do not count.
+    """
+    statuses: list[Any] = []
+    complete = False
+    one_order = False
+    for step in steps:
+        if step["type"] == "tool_call" and step["tool"] == "get_payments":
+            one_order = step["args"].get("order_id") is not None
+        for data in _results("get_payments", [step]):
+            payments = data.get("payments")
+            if not isinstance(payments, list):
+                continue
+            statuses += [p.get("status") for p in payments if isinstance(p, dict)]
+            complete = complete or (data.get("has_more") is False and not one_order)
+    charged = [status for status in statuses if status not in _NOT_CHARGED]
+    refunded = all(status == PaymentStatus.REFUNDED.value for status in charged)
+    return complete and bool(charged) and refunded
 
 
 def _order_lists(steps: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:

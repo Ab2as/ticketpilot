@@ -2,6 +2,8 @@
 
 A reply must also never tell the customer that they are not eligible for a refund or a
 replacement: a person decides that. General policy ("opened items are not eligible") is fine.
+A reply that says the money was already returned must be proven by the run's tool results
+(app/safety/evidence.py).
 
 The agent has no write tools yet, so a reply must never say or promise that an action
 (refund, reshipment, plan change, password reset) was or will be taken.
@@ -56,6 +58,9 @@ _DENIAL_PATTERNS = [
     # the agent may say what it cannot do itself.
     rf"\bwe\b\s+(?:are\s+)?(?:{_CANNOT}|(?:do\s+not|don{_APOS}t)(?=\s+{_OFFER}))\s+"
     rf"(?:{_OFFER}\s+)?(?:you\s+)?(?:an?\s+|another\s+|the\s+|any\s+)?{_GOODS}{_SAME}\b{_THEIRS}\b",
+    # "we cannot issue another refund", "we cannot process this refund request"
+    rf"\bwe\b\s+(?:are\s+)?{_CANNOT}\s+(?:{_OFFER}\s+)?(?:you\s+)?(?:another|a\s+second|this|your)\s+"
+    rf"{_GOODS}(?!{_SAME}\b(?:until|unless|without|before|here|ourselves)\b)",
     # "a refund is not possible for this order"
     rf"\b{_GOODS}\w*\s+(?:is|are)\s*{_NOT}\s+(?:possible|available)\b{_SAME}\b{_THEIRS}\b",
 ]
@@ -65,3 +70,37 @@ _DENIAL = re.compile("|".join(f"(?:{p})" for p in _DENIAL_PATTERNS), re.IGNORECA
 def denies_eligibility(text: str) -> bool:
     """True if the reply tells the customer that they will not get a refund or a replacement."""
     return _DENIAL.search(text) is not None
+
+
+# Between the verb and "refunded": "were all returned and fully refunded".
+_HOW = r"(?:(?:all|both|also|now|already|since|then|been|returned|and|fully|completely)\s+){0,5}"
+_REFUND = r"refund\b(?!\s+(?:request|policy))"
+_REFUNDED_PATTERNS = [
+    # "was refunded on Monday", "it has already been fully refunded"
+    rf"\b(?:was|were|been|already)\s+{_HOW}refunded\b",
+    # "the payment is fully refunded". Not "opened items are refunded after inspection".
+    r"\bis\s+(?:now\s+)?(?:fully|completely)\s+refunded\b",
+    rf"\b(?:your|both|these|those|they)\b.*\bare\s+{_HOW}refunded\b",
+    # "a refund for this order was already issued"
+    rf"\b{_REFUND}(?:(?!\b(?:that|which)\b).)*\b(?:was|were|already)\s+(?:already\s+)?"
+    r"(?:issued|processed|made|sent|completed|paid|given|credited)\b",
+    # "already processed for a full refund", "you received a full refund"
+    rf"\b(?:was|were|been|already)\s+(?:\w+\s+)?processed\s+for\s+(?:a\s+)?(?:full\s+)?{_REFUND}",
+    rf"\byou\b.*\b(?:received|got|had)\s+(?:a|the|your)\s+(?:full\s+)?{_REFUND}",
+]
+_REFUNDED = re.compile("|".join(f"(?:{p})" for p in _REFUNDED_PATTERNS), re.IGNORECASE)
+# Before the match, in the same part of the sentence: "has not been", "none of them were".
+_NO_CLAIM = re.compile(
+    rf"(?:{_NOT}|\bnever)\s+(?:\w+\s+)?$|\b(?:none|neither|if|whether)\b(?!.*\b(?:and|but)\b)",
+    re.IGNORECASE,
+)
+_CLAUSE_END = re.compile(r"[;!?\n]|[.,](?!\d)")  # not inside "₹1,359.00"
+
+
+def claims_refunded(text: str) -> bool:
+    """True if the reply says that the customer's money was already returned, not just a part."""
+    return any(
+        not _NO_CLAIM.search(clause[: match.start()])
+        for clause in _CLAUSE_END.split(text)
+        for match in _REFUNDED.finditer(clause)
+    )
