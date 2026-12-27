@@ -12,7 +12,9 @@ from fastapi import Depends, HTTPException, Request, status
 from sqlalchemy import ColumnElement, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import Settings, get_settings
 from app.core.db import get_session
+from app.demo.origin import READING_METHODS, check_origin
 from app.demo.sessions import SESSION_COOKIE, find_session
 from app.models.business import Customer
 from app.models.support import Ticket
@@ -65,9 +67,16 @@ async def lock_own_customer(
 
 
 async def current_visitor(
-    request: Request, session: Annotated[AsyncSession, Depends(get_session)]
+    request: Request,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
 ) -> Visitor:
-    """The caller's session. One answer for a missing, unknown and expired one."""
+    """The caller's session. One answer for a missing, unknown and expired one.
+
+    Every visitor route needs this, so the Origin check cannot be forgotten on a new one.
+    """
+    if request.method not in READING_METHODS:
+        check_origin(request, settings)
     token = request.cookies.get(SESSION_COOKIE)
     session_id = await find_session(session, token) if token else None
     # Gives the connection back: the session itself stays open until the response is sent, and

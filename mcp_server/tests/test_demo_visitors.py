@@ -32,7 +32,7 @@ from tests.agents.fakes import (
     tool_step,
     triage_step,
 )
-from tests.api.conftest import DemoClient
+from tests.api.conftest import ORIGIN, DemoClient
 from tests.db import migrate, seed, temporary_database
 
 pytestmark = pytest.mark.anyio
@@ -64,6 +64,12 @@ class Demo:
         self._settings = Settings(
             database_url="postgresql+asyncpg://unused/unused",
             env="test",
+            allowed_origins=[ORIGIN],
+            demo_tickets_per_visitor_hour=100,
+            demo_tickets_per_ip_hour=100,
+            demo_tickets_per_ip_day=100,
+            demo_starts_per_ip_hour=100,
+            demo_starts_per_ip_day=100,
             agent_retry_backoff_seconds=0,
         )
 

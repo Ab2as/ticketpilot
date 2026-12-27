@@ -84,3 +84,8 @@ class ApprovalDecision(StrEnum):
 class EvalCaseSource(StrEnum):
     SEED = "seed"
     FROM_CORRECTION = "from_correction"
+
+
+class DemoUsageKind(StrEnum):
+    START = "start"
+    TICKET = "ticket"

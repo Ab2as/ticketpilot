@@ -1,9 +1,13 @@
+import re
 from datetime import datetime
 from functools import lru_cache
+from ipaddress import IPv4Network, IPv6Network
 from typing import Literal
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_ORIGIN = re.compile(r"https?://[a-z0-9.-]+(:[0-9]{1,5})?")
 
 
 class Settings(BaseSettings):
@@ -72,9 +76,55 @@ class Settings(BaseSettings):
     agent_max_steps: int = Field(default=6, ge=1, le=20)
     agent_max_retries: int = Field(default=2, ge=0, le=5)
     agent_retry_backoff_seconds: float = Field(default=0.5, ge=0)
+    # Total time for one run, checked between steps: a step that has begun is finished, so a
+    # refund is never cut off. After it a person takes the ticket.
+    agent_run_time_limit_seconds: float = Field(default=300, gt=0)
     # Hard limit: the graph executes a refund on its own only up to this amount (₹2,000).
     # Larger refunds go to a human.
     agent_auto_refund_cap_paise: int = Field(default=200_000, gt=0)
+
+    # Limits of the public demo (app/demo/limits.py). Hours and days are rolling windows.
+    demo_tickets_per_visitor_hour: int = Field(default=10, ge=1)
+    demo_tickets_per_ip_hour: int = Field(default=20, ge=1)
+    demo_tickets_per_ip_day: int = Field(default=40, ge=1)
+    demo_tickets_per_day: int = Field(default=200, ge=1)
+    demo_runs_per_visitor: int = Field(default=1, ge=1)
+    # Below demo_runs_total, or one person without a cookie could take every run.
+    demo_runs_per_ip: int = Field(default=1, ge=1)
+    demo_runs_total: int = Field(default=2, ge=1)
+    demo_starts_per_ip_hour: int = Field(default=5, ge=1)
+    demo_starts_per_ip_day: int = Field(default=10, ge=1)
+    demo_active_visitors: int = Field(default=200, ge=1)
+    demo_streams_per_visitor: int = Field(default=3, ge=1)
+    demo_session_hours: int = Field(default=4, ge=1)
+    # A running agent renews its slot; after a crash the slot is free again this much later.
+    demo_run_slot_seconds: float = Field(default=120, gt=0)
+
+    # How often the API deletes expired visitors, and looks for runs that were cut off.
+    demo_cleanup_interval_seconds: float = Field(default=3600, gt=0)
+    demo_recovery_interval_seconds: float = Field(default=120, gt=0)
+
+    # What one request may send. The subject's column holds 300 characters.
+    max_request_body_bytes: int = Field(default=65_536, ge=1024)
+    ticket_subject_max_chars: int = Field(default=300, ge=1, le=300)
+    ticket_body_max_chars: int = Field(default=5000, ge=1)
+
+    # Pages that may act for a visitor (app/demo/origin.py): exact origins, never "*". The default
+    # suits a developer machine; the API does not start with ENV=demo or prod until this is set.
+    allowed_origins: list[str] = ["http://localhost:5173", "http://localhost:8000"]
+    # Networks of the proxies in front of the API. Only they are believed about the caller's IP
+    # (X-Forwarded-For). MUST be set behind CloudFront or any other proxy: otherwise all visitors
+    # have the proxy's IP and share the limits per IP.
+    trusted_proxies: list[IPv4Network | IPv6Network] = []
+
+    @field_validator("allowed_origins")
+    @classmethod
+    def _exact_origins(cls, origins: list[str]) -> list[str]:
+        origins = [origin.lower().removesuffix("/") for origin in origins]
+        for origin in origins:
+            if not _ORIGIN.fullmatch(origin):
+                raise ValueError('an origin looks like https://example.com, and "*" is not allowed')
+        return origins
 
 
 @lru_cache

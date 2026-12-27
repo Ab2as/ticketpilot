@@ -1,4 +1,7 @@
-"""Delete expired demo visitors and all their data: python -m app.demo.cleanup
+"""Delete expired demo visitors and all their data, and usage that no limit counts any more.
+
+The API does it every hour by itself (app/main.py); python -m app.demo.cleanup does it now. Several
+copies may run at once: a visitor that another copy is deleting is skipped.
 
 Each visitor goes in one transaction, so completely or not at all. Rows are found only through
 customers.demo_session_id, so nobody else's data can be reached. Every foreign key is RESTRICT: a
@@ -22,8 +25,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from app.agents.approvals import STALE_RUN_AFTER
 from app.core.config import get_settings
 from app.core.locks import lock_customer
+from app.demo.limits import DAY
 from app.models.business import Customer, Order, Payment, Shipment
-from app.models.demo import DemoSession
+from app.models.demo import DemoSession, DemoUsage
 from app.models.support import Action, AgentRun, Approval, Ticket
 
 logger = logging.getLogger("ticketpilot.demo")
@@ -60,6 +64,27 @@ async def delete_expired_visitors(
             failed += 1
             _log(logging.ERROR, "demo_cleanup_failed", session_id, error=type(exc).__name__)
     return CleanupResult(deleted, len(expired) - deleted - failed, failed)
+
+
+async def clean_up(sessionmaker: async_sessionmaker[AsyncSession]) -> CleanupResult:
+    now = datetime.now(UTC)
+    result = await delete_expired_visitors(sessionmaker, now=now)
+    async with sessionmaker() as session:
+        # A slot that is still open is closed by the recovery (app/demo/recovery.py).
+        await session.execute(
+            delete(DemoUsage).where(
+                DemoUsage.created_at <= now - DAY, DemoUsage.slot_expires_at.is_(None)
+            )
+        )
+        await session.commit()
+    _log(
+        logging.INFO,
+        "demo_cleanup_finished",
+        deleted=result.deleted,
+        skipped=result.skipped,
+        failed=result.failed,
+    )
+    return result
 
 
 async def delete_visitor(session: AsyncSession, session_id: uuid.UUID, *, now: datetime) -> bool:
@@ -118,18 +143,9 @@ async def run(database_url: str) -> int:
     """Clean up once and return the exit code."""
     engine = create_async_engine(database_url)
     try:
-        result = await delete_expired_visitors(
-            async_sessionmaker(engine, expire_on_commit=False), now=datetime.now(UTC)
-        )
+        result = await clean_up(async_sessionmaker(engine, expire_on_commit=False))
     finally:
         await engine.dispose()
-    _log(
-        logging.INFO,
-        "demo_cleanup_finished",
-        deleted=result.deleted,
-        skipped=result.skipped,
-        failed=result.failed,
-    )
     return 1 if result.failed else 0
 
 

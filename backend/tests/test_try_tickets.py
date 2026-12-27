@@ -185,6 +185,19 @@ async def test_run_case_uses_its_own_demo_copy_and_clears_nothing(migrated_url: 
     assert app.dependency_overrides == {}, "the app is left as it was"
 
 
+async def test_the_script_is_not_stopped_by_the_limits_of_the_demo(migrated_url: str) -> None:
+    @asynccontextmanager
+    async def tools() -> AsyncIterator[FakeTools]:
+        yield FakeTools()
+
+    for case in try_tickets.CASES[:6]:  # one more than an IP may start in an hour
+        llm = FakeLLM([triage_step(), reply_step("Hello."), review_step()])
+        row = await try_tickets.run_case(
+            case, settings=_settings(migrated_url), llm=llm, tools_factory=tools
+        )
+        assert row.outcome == "replied"
+
+
 def test_a_bad_save_path_is_refused_before_any_run(tmp_path: Path) -> None:
     with pytest.raises(SystemExit):
         try_tickets.parse_args(["--save-steps", str(tmp_path / "missing" / "steps.json")])

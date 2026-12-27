@@ -13,17 +13,25 @@ from sqlalchemy import text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.api.tickets import get_agent_runner
+from app.core.config import Settings, get_settings
 from app.core.db import get_session
 from app.demo import cleanup
 from app.demo.access import Visitor, lock_own_customer
 from app.demo.sessions import SESSION_COOKIE, NewDemo, start_demo
 from app.main import app
-from app.models.demo import DemoSession
+from app.models.demo import DemoSession, DemoUsage
 from app.models.support import Action, Approval, Ticket
 from tests.agents.fakes import FakeLLM
-from tests.api.conftest import add_action, add_ticket, make_runner
+from tests.api.conftest import ORIGIN, add_action, add_ticket, make_runner
+from tests.limits import NO_LIMITS
 
 Sessions = async_sessionmaker[AsyncSession]
+SETTINGS = Settings(
+    database_url="postgresql+asyncpg://unused/unused",
+    env="test",
+    allowed_origins=[ORIGIN],
+    **NO_LIMITS,  # type: ignore[arg-type]
+)
 TABLES = (
     "demo_sessions", "customers", "orders", "payments", "shipments", "tickets", "agent_runs",
     "actions", "approvals", "kb_chunks", "eval_cases", "eval_runs",
@@ -47,7 +55,7 @@ async def _snapshot(sessions: Sessions) -> dict[str, list[str]]:
 
 async def _visitor(sessions: Sessions, *, expired: bool = False) -> NewDemo:
     async with sessions() as session:
-        demo = await start_demo(session, old_token=None)
+        demo = await start_demo(session, old_token=None, ip="192.0.2.1", settings=SETTINGS)
         if expired:
             await session.execute(
                 update(DemoSession)
@@ -119,7 +127,7 @@ async def test_removes_everything_of_expired_visitors_and_nothing_else(sessions:
 async def test_a_restarted_demo_is_removed_at_once(sessions: Sessions) -> None:
     old = await _visitor(sessions)
     async with sessions() as session:
-        new = await start_demo(session, old_token=old.token)
+        new = await start_demo(session, old_token=old.token, ip="192.0.2.1", settings=SETTINGS)
 
     assert (await _cleanup(sessions)).deleted == 1
 
@@ -246,12 +254,14 @@ async def post_ticket(sessions: Sessions) -> AsyncIterator[Post]:
 
     app.dependency_overrides[get_session] = session_override
     app.dependency_overrides[get_agent_runner] = lambda: make_runner(sessions, FakeLLM([]))
+    app.dependency_overrides[get_settings] = lambda: SETTINGS
 
     async def post(demo: NewDemo) -> int:
         async with AsyncClient(
             transport=ASGITransport(app=app),
             base_url="https://test",
             cookies={SESSION_COOKIE: demo.token},
+            headers={"Origin": ORIGIN},
         ) as client:
             body = {"customer_id": str(_customer(demo)), "subject": "s", "body": "b"}
             return (await client.post("/tickets", json=body)).status_code
@@ -301,3 +311,48 @@ async def test_an_agent_that_starts_after_the_deletion_leaves_nothing(sessions: 
 
     async with sessions() as session:
         assert await session.scalar(text("SELECT count(*) FROM agent_runs")) == 0
+
+
+# --- hourly, and in more than one copy -------------------------------------------------------
+
+
+async def test_copies_at_once_delete_each_visitor_once(sessions: Sessions) -> None:
+    for _ in range(5):
+        await _work(sessions, _customer(await _visitor(sessions, expired=True)))
+    active = await _visitor(sessions)
+
+    results = await asyncio.gather(*(cleanup.clean_up(sessions) for _ in range(3)))
+
+    assert sum(result.deleted for result in results) == 5
+    assert sum(result.failed for result in results) == 0
+    async with sessions() as session:
+        assert (await session.scalars(text("SELECT id FROM demo_sessions"))).all() == [
+            active.session_id
+        ]
+
+
+async def test_usage_is_kept_for_a_day_and_outlives_the_visitor(sessions: Sessions) -> None:
+    """Deleting it earlier would reset a limit."""
+    now = datetime.now(UTC)
+    ages = {"old": timedelta(hours=24, minutes=1), "new": timedelta(hours=23, minutes=59)}
+    async with sessions() as session:
+        for ip, age in ages.items():
+            for slot in (None, now):  # a slot that is still open belongs to the recovery
+                session.add(
+                    DemoUsage(
+                        kind="ticket",
+                        visitor_id=uuid.uuid4(),
+                        ip=ip,
+                        ticket_id=uuid.uuid4(),
+                        created_at=now - age,
+                        slot_expires_at=slot,
+                    )
+                )
+        await session.commit()
+    await _visitor(sessions, expired=True)
+
+    await asyncio.gather(*(cleanup.clean_up(sessions) for _ in range(2)))
+
+    async with sessions() as session:
+        left = (await session.scalars(text("SELECT ip FROM demo_usage ORDER BY ip"))).all()
+    assert left == ["192.0.2.1", "new", "new", "old"]
