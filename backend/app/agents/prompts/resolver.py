@@ -102,6 +102,15 @@ WRONGLY_REFUNDED_FEEDBACK = (
 )
 
 
+REFUND_REQUEST_FEEDBACK = (
+    "Your reply was not sent: the customer asks for money back, and the tool results do not show "
+    "that nothing is left to refund. You do not decide that they get nothing. If you do not have "
+    "the complete list of their payments, call get_payments without order_id and with limit 100. "
+    "If a refund is owed, propose issue_refund. If every payment is already refunded, say so. "
+    "Otherwise reply again: a teammate then takes over."
+)
+
+
 def ticket_message(subject: str, body: str, category: str | None = None) -> str:
     """The customer's ticket, fenced so the model treats it as data.
 

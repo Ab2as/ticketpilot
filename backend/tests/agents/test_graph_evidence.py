@@ -12,6 +12,8 @@ from app.core.config import Settings
 from tests.agents.fakes import (
     FakeLLM,
     FakeTools,
+    RefundTools,
+    propose_refund_step,
     propose_reship_step,
     reply_step,
     reship_tools,
@@ -283,6 +285,96 @@ async def test_a_true_already_refunded_reply_is_sent() -> None:
     result = await _run(llm, get_payments=_payments("refunded", "refunded"))
 
     assert (result.outcome, result.draft_reply) == ("replied", ALL_REFUNDED)
+
+
+# --- a customer who asks for money back ---
+
+INVENTED_POLICY = "We cannot issue a refund for delivered items."
+WANTS_REFUND = "I would like a refund for my delivered order."
+
+
+@pytest.mark.parametrize("category", ["billing_issue", "account_access"])
+@pytest.mark.parametrize("text", [INVENTED_POLICY, "Thanks for your message."])
+async def test_only_replying_to_a_refund_request_goes_to_a_person(category: str, text: str) -> None:
+    """Whatever the reply says: a payment is open, so a person decides about the refund."""
+    reply = reply_step(text)
+    llm = FakeLLM([triage_step(category), tool_step("get_payments"), reply, reply])
+
+    result = await _run(llm, body=WANTS_REFUND, get_payments=_payments("refunded", "succeeded"))
+
+    assert (result.outcome, result.reason) == ("needs_human", "reply_ignores_refund_request")
+    assert result.draft_reply == NEEDS_HUMAN_REPLY
+    assert "review" not in _types(result)
+
+
+async def test_without_looking_at_the_payments_a_refund_request_is_not_answered() -> None:
+    llm = FakeLLM([triage_step(), reply_step(REPLY), reply_step(REPLY)])
+
+    result = await _run(llm, body=WANTS_REFUND)
+
+    assert (result.outcome, result.reason) == ("needs_human", "reply_ignores_refund_request")
+
+
+async def test_after_being_sent_back_the_model_can_propose_the_refund() -> None:
+    payment_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    listed = {"has_more": False, "payments": [{"id": payment_id, "status": "succeeded"}]}
+    llm = FakeLLM(
+        [
+            triage_step("billing_issue"),
+            tool_step("get_payments"),
+            reply_step(INVENTED_POLICY),
+            propose_refund_step(payment_id, 500),
+            review_step(),
+        ]
+    )
+    tools = RefundTools()
+
+    result = await _run(
+        llm, tools, body=WANTS_REFUND, get_payments=ToolResult(ok=True, data=listed)
+    )
+
+    feedback = llm.calls[3][-1].content
+    assert "issue_refund" in feedback and "limit 100" in feedback
+    assert result.outcome == "action_executed"
+
+
+async def test_after_a_refused_refund_a_reply_goes_straight_to_a_person() -> None:
+    payment_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    listed = {"has_more": False, "payments": [{"id": payment_id, "status": "succeeded"}]}
+    llm = FakeLLM(
+        [
+            triage_step("billing_issue"),
+            tool_step("get_payments"),
+            propose_refund_step(payment_id, 500),
+            review_step(),
+            reply_step(REPLY),
+        ]
+    )
+    tools = RefundTools(dry_run=ToolResult(ok=True, data={"ok": False, "error": "no"}))
+
+    result = await _run(
+        llm, tools, body=WANTS_REFUND, get_payments=ToolResult(ok=True, data=listed)
+    )
+
+    assert (result.outcome, result.reason) == ("needs_human", "reply_ignores_refund_request")
+
+
+@pytest.mark.parametrize(
+    ("body", "payments"),
+    [
+        (WANTS_REFUND, _payments("refunded")),
+        ("What is your refund policy?", _payments("succeeded")),
+    ],
+    ids=["nothing left to refund", "policy question"],
+)
+async def test_a_reply_is_enough_when_there_is_no_refund_to_decide(
+    body: str, payments: ToolResult
+) -> None:
+    llm = FakeLLM(
+        [triage_step(), tool_step("get_payments"), reply_step("Here you go."), review_step()]
+    )
+
+    assert (await _run(llm, body=body, get_payments=payments)).outcome == "replied"
 
 
 # --- rule 4: money back ---

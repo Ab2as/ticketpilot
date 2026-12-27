@@ -132,13 +132,15 @@ async def test_a_null_order_id_needs_no_lookup() -> None:
 
 
 async def test_an_unseen_payment_id_is_refused_before_the_review_and_the_dry_run() -> None:
-    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, 500), *END])
+    reply = reply_step("A teammate will check.")
+    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, 500), reply, reply])
     tools = _tools()
 
     result = await _run(llm, tools, body=f"Refund payment {PAYMENT_ID}")
 
     assert tools.calls == []
-    assert [r["target"] for r in _steps(result, "review")] == ["reply"]
+    assert _steps(result, "review") == []
+    assert result.outcome == "needs_human"
     [rejected] = _steps(result, "proposal_rejected")
     assert "payment_id" in rejected["error"] and "get_payments" in rejected["error"]
     assert rejected["error"] in llm.calls[2][-1].content
