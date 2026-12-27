@@ -192,13 +192,16 @@ async def get_orders(session: AsyncSession, params: GetOrdersInput) -> OrdersOut
             select(Order)
             .where(Order.customer_id == params.customer_id)
             .order_by(Order.created_at.desc(), Order.id)
-            .limit(params.limit)
+            .limit(params.limit + 1)  # one more, to know whether older ones exist
         )
     ).all()
+    has_more = len(orders) > params.limit
+    orders = orders[: params.limit]
     shipments = await _current_shipment_statuses(session, [o.id for o in orders])
     refunded = await _fully_refunded(session, [o.id for o in orders])
     return OrdersOut(
         customer_id=params.customer_id,
+        has_more=has_more,
         orders=[
             OrderOut(
                 id=o.id,
@@ -232,7 +235,7 @@ async def get_payments(session: AsyncSession, params: GetPaymentsInput) -> Payme
         .join(Order, Payment.order_id == Order.id)
         .where(Order.customer_id == params.customer_id)
         .order_by(Payment.created_at.desc(), Payment.id)
-        .limit(params.limit)
+        .limit(params.limit + 1)  # one more, to know whether older ones exist
     )
     if params.order_id is not None:
         stmt = stmt.where(Payment.order_id == params.order_id)
@@ -240,6 +243,7 @@ async def get_payments(session: AsyncSession, params: GetPaymentsInput) -> Payme
     rows = (await session.execute(stmt)).all()
     return PaymentsOut(
         customer_id=params.customer_id,
+        has_more=len(rows) > params.limit,
         payments=[
             PaymentOut(
                 id=p.id,
@@ -251,7 +255,7 @@ async def get_payments(session: AsyncSession, params: GetPaymentsInput) -> Payme
                 created_at=p.created_at,
                 possible_duplicate=p.status in _CHARGED_STATUSES and same_amount > 1,
             )
-            for p, same_amount in rows
+            for p, same_amount in rows[: params.limit]
         ],
     )
 
