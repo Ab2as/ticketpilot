@@ -6,16 +6,17 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import insert, select, update
+from sqlalchemy import insert, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import Settings
+from app.demo.limits import reserve_start
 from app.models.business import Customer, Order, Payment, Shipment
 from app.models.demo import DemoSession
 from seed.data import DEMO_CUSTOMERS
 from seed.demo import demo_copy
 
 SESSION_COOKIE = "demo_session"
-SESSION_LIFETIME = timedelta(hours=24)
 
 
 @dataclass(frozen=True)
@@ -39,22 +40,30 @@ def _hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-async def start_demo(session: AsyncSession, *, old_token: str | None) -> NewDemo:
-    """A new visitor with a fresh copy of the demo data. Ends the session of old_token."""
-    now = datetime.now(UTC)
+async def start_demo(
+    session: AsyncSession, *, old_token: str | None, ip: str, settings: Settings
+) -> NewDemo:
+    """A fresh copy of the demo data, or LimitExceededError.
+
+    The owner of old_token stays the same visitor, for the limits, also when it has expired. Their
+    earlier sessions end.
+    """
+    visitor_id = None
     if old_token is not None:
-        # Expired, not deleted: cleanup removes the data in its own time.
-        await session.execute(
-            update(DemoSession)
-            .where(DemoSession.token_hash == _hash(old_token), DemoSession.expires_at > now)
-            .values(expires_at=now)
+        visitor_id = await session.scalar(
+            select(DemoSession.visitor_id).where(DemoSession.token_hash == _hash(old_token))
         )
+    visitor_id = visitor_id or uuid.uuid4()
+    await reserve_start(session, settings, visitor_id=visitor_id, ip=ip)
     token = secrets.token_urlsafe(32)
     session_id = uuid.uuid4()
     copy = demo_copy(session_id)
     await session.execute(
         insert(DemoSession).values(
-            id=session_id, token_hash=_hash(token), expires_at=now + SESSION_LIFETIME
+            id=session_id,
+            token_hash=_hash(token),
+            expires_at=datetime.now(UTC) + timedelta(hours=settings.demo_session_hours),
+            visitor_id=visitor_id,
         )
     )
     await session.execute(insert(Customer), copy.customers)

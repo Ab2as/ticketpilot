@@ -1,12 +1,13 @@
 """Runs the resolver for one ticket, streams its steps and saves the run in agent_runs."""
 
+import asyncio
 import json
 import logging
 import time
 import traceback
 import uuid
-from collections.abc import Callable
-from contextlib import AbstractAsyncContextManager
+from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
 
@@ -18,6 +19,7 @@ from app.agents.mcp_client import McpConfigError, McpToolClient, ToolClient, Too
 from app.agents.replies import NEEDS_HUMAN_REPLY
 from app.core.config import Settings
 from app.core.llm import LLMProvider
+from app.demo.limits import release_slot, renew_slot
 from app.models.enums import TicketStatus
 from app.models.support import AgentRun, Ticket
 
@@ -101,16 +103,17 @@ class AgentRunner:
         started = time.perf_counter()
         _log("agent_run_started", ticket_id, run_id)
         try:
-            try:
-                result = await self._resolve(ticket_id, run_id)
-            except Exception as exc:
-                # A bug, not an LLM/tool failure (those are handled in the graph). The run is
-                # still saved and the ticket goes to a human.
-                _log_exception("agent_run_crashed", ticket_id, run_id, exc)
-                result = _handover("internal_error")
+            async with self._slot_kept(ticket_id, run_id):
+                try:
+                    result = await self._resolve(ticket_id, run_id)
+                except Exception as exc:
+                    # A bug, not an LLM/tool failure (those are handled in the graph). The run is
+                    # still saved and the ticket goes to a human.
+                    _log_exception("agent_run_crashed", ticket_id, run_id, exc)
+                    result = _handover("internal_error")
             latency_ms = round((time.perf_counter() - started) * 1000)
             try:
-                await self._save(ticket_id, run_id, result, latency_ms)
+                saved = await self._save(ticket_id, run_id, result, latency_ms)
             except Exception as exc:
                 _log_exception("agent_run_save_failed", ticket_id, run_id, exc)
                 await self.bus.publish(
@@ -122,22 +125,47 @@ class AgentRunner:
                 {
                     "type": "done",
                     "run_id": str(run_id),
-                    "outcome": result.outcome,
-                    "reason": result.reason,
-                    "draft_reply": result.draft_reply,
+                    **{key: saved.get(key) for key in ("outcome", "reason", "draft_reply")},
                 },
             )
             _log(
                 "agent_run_finished",
                 ticket_id,
                 run_id,
-                outcome=result.outcome,
-                reason=result.reason,
+                outcome=saved["outcome"],
+                reason=saved["reason"],
                 llm_calls=result.llm_calls,
                 latency_ms=latency_ms,
             )
         finally:
             await self.bus.close(ticket_id)
+
+    @asynccontextmanager
+    async def _slot_kept(self, ticket_id: uuid.UUID, run_id: uuid.UUID) -> AsyncIterator[None]:
+        """Renew the run's slot while it is going (app/demo/limits.py).
+
+        Not for longer than twice the time limit, which is far more than the last step may take:
+        a run that is stuck all the same must not hold its slot forever.
+        """
+        settings = self._settings
+        until = time.monotonic() + 2 * settings.agent_run_time_limit_seconds
+
+        async def renew() -> None:
+            while time.monotonic() < until:
+                await asyncio.sleep(settings.demo_run_slot_seconds / 4)
+                try:
+                    async with self._sessionmaker() as session:
+                        await renew_slot(session, settings, ticket_id)
+                        await session.commit()
+                except Exception as exc:
+                    _log_exception("agent_slot_renewal_failed", ticket_id, run_id, exc)
+
+        renewing = asyncio.create_task(renew())
+        try:
+            yield
+        finally:
+            renewing.cancel()
+            await asyncio.gather(renewing, return_exceptions=True)
 
     async def _resolve(self, ticket_id: uuid.UUID, run_id: uuid.UUID) -> AgentResult:
         async with self._sessionmaker() as session:
@@ -187,25 +215,39 @@ class AgentRunner:
 
     async def _save(
         self, ticket_id: uuid.UUID, run_id: uuid.UUID, result: AgentResult, latency_ms: int
-    ) -> None:
+    ) -> dict[str, Any]:
+        """Returns the saved graph_state.
+
+        A run that was given up in the meantime (app/demo/recovery.py) stays failed: the visitor
+        has been told so. Only what it did is added.
+        """
         async with self._sessionmaker() as session:
+            # With the run, so the slot of a run that could not be saved expires instead.
+            await release_slot(session, ticket_id)
             # Usually saved at run start; missing when the run crashed before that.
-            run = await session.get(AgentRun, run_id)
+            run = await session.get(AgentRun, run_id, with_for_update=True)
             if run is None:
                 run = AgentRun(id=run_id, ticket_id=ticket_id)
                 session.add(run)
-            run.graph_state = {
+            given_up = run.graph_state is not None and run.graph_state.get("outcome") is not None
+            state = {
                 "outcome": result.outcome,
                 "reason": result.reason,
                 "draft_reply": result.draft_reply,
                 "llm_calls": result.llm_calls,
                 "triage": result.triage.model_dump(mode="json") if result.triage else None,
             }
+            if given_up:
+                state = run.graph_state
+            run.graph_state = state
             run.steps = result.steps
             run.tokens_in = result.tokens_in
             run.tokens_out = result.tokens_out
             run.cost_micro_usd = 0  # local Ollama; Bedrock pricing comes with that provider
             run.latency_ms = latency_ms
+            if given_up:
+                await session.commit()
+                return state
             ticket = await session.get_one(Ticket, ticket_id)
             if result.triage is not None:
                 # Advisory labels for the queue; never used for authorization.
@@ -221,3 +263,4 @@ class AgentRunner:
             if ticket.status == TicketStatus.RESOLVED:
                 ticket.resolved_at = datetime.now(UTC)
             await session.commit()
+            return state

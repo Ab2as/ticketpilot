@@ -23,7 +23,7 @@ from app.core.db import get_session
 from app.main import app
 from app.models.business import Customer
 from app.models.demo import DemoSession
-from app.models.support import Action, Approval, Ticket
+from app.models.support import Action, AgentRun, Approval, Ticket
 from seed.data import DEMO_CUSTOMERS
 from tests.agents.fakes import FakeLLM
 from tests.api.conftest import DemoClient, NewVisitor, add_action, add_ticket, make_runner
@@ -192,8 +192,16 @@ async def test_ticket_details_are_a_fixed_list_of_fields(
     ticket_id, action_id = await add_action(
         sessionmaker,
         client.customers[CUSTOMER],
-        graph_state={"outcome": "awaiting_approval", "draft_reply": "SECRET draft"},
-        steps=[{"type": "thought", "text": "SECRET thought"}],
+        graph_state={
+            "outcome": "awaiting_approval",
+            "reason": "SECRET reason",
+            "draft_reply": "We are looking into it.",
+            "triage": {"category": "SECRET triage"},
+        },
+        steps=[
+            {"type": "thought", "text": "SECRET thought"},
+            {"type": "review", "reply": "SECRET sent back", "feedback": "SECRET feedback"},
+        ],
         trace_id="SECRET-trace",
     )
 
@@ -203,8 +211,9 @@ async def test_ticket_details_are_a_fixed_list_of_fields(
     data = response.json()
     assert set(data) == {
         "ticket_id", "customer_id", "subject", "body", "status", "category", "priority",
-        "created_at", "resolved_at", "actions",
+        "created_at", "resolved_at", "actions", "reply",
     }  # fmt: skip
+    assert data["reply"] == "We are looking into it."
     [action] = data["actions"]
     assert set(action) == {
         "action_id", "tool", "status", "amount_paise", "risk_score", "created_at",
@@ -213,6 +222,39 @@ async def test_ticket_details_are_a_fixed_list_of_fields(
     assert (action["action_id"], action["amount_paise"]) == (str(action_id), 500)
     for hidden in ("SECRET", "secret-key", "model text", "internal detail"):
         assert hidden not in response.text
+
+
+async def test_there_is_no_reply_until_the_latest_run_has_an_outcome(
+    visitors: tuple[DemoClient, DemoClient], sessionmaker: Sessions
+) -> None:
+    client, _ = visitors
+    ticket_id = await add_ticket(sessionmaker, client.customers[CUSTOMER])
+
+    async def reply() -> str | None:
+        shown: str | None = (await client.get(f"/tickets/{ticket_id}")).json()["reply"]
+        return shown
+
+    async def add_run(age: timedelta, **graph_state: Any) -> None:
+        async with sessionmaker() as session:
+            session.add(
+                AgentRun(
+                    ticket_id=ticket_id,
+                    created_at=datetime.now(UTC) - age,
+                    graph_state=graph_state,
+                    steps=[],
+                    tokens_in=0,
+                    tokens_out=0,
+                    cost_micro_usd=0,
+                    latency_ms=0,
+                )
+            )
+            await session.commit()
+
+    assert await reply() is None
+    await add_run(timedelta(minutes=2), outcome="replied", draft_reply="First.")
+    assert await reply() == "First."
+    await add_run(timedelta(minutes=1), outcome=None, draft_reply="Not final")
+    assert await reply() is None
 
 
 async def test_ticket_list_is_newest_first_and_limited(

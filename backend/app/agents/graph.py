@@ -27,6 +27,10 @@ Safety in code, not only in the prompt:
   money back;
 - a reply needs the tool result its triage category calls for, and cannot be all a delivery
   ticket gets when a shipment is lost or delayed (app/safety/evidence.py);
+- a reply, whatever it says, cannot be all a customer gets who asks for money back, unless a
+  complete list of their payments shows nothing left to refund;
+- a reply that says the customer was already refunded needs a complete list of their payments
+  with none left to refund;
 - customer_id comes from the ticket record and is injected into every tool call;
 - a step limit, per-call timeouts and retries with backoff; any failure ends the run
   with a safe "needs human" result instead of a guess;
@@ -38,7 +42,8 @@ import asyncio
 import json
 import uuid
 from collections.abc import Awaitable, Callable
-from typing import Any, Literal, TypedDict
+from time import monotonic
+from typing import Any, Literal, Protocol, TypedDict
 
 from langgraph.errors import GraphRecursionError
 from langgraph.graph import END, StateGraph
@@ -60,8 +65,10 @@ from app.agents.prompts.resolver import (
     ACTION_CLAIM_FEEDBACK,
     ELIGIBILITY_FEEDBACK,
     INVALID_OUTPUT_FEEDBACK,
+    REFUND_REQUEST_FEEDBACK,
     SHIPMENT_PROBLEM_FEEDBACK,
     SYSTEM_PROMPT,
+    WRONGLY_REFUNDED_FEEDBACK,
     evidence_feedback,
     ticket_message,
     tool_result_message,
@@ -74,9 +81,14 @@ from app.agents.triage import TriageResult, run_triage
 from app.core.config import Settings
 from app.core.llm import ChatMessage, LLMProvider
 from app.models.enums import TicketCategory
-from app.safety.evidence import missing_evidence, shows_shipment_problem
-from app.safety.refund_request import asks_for_money_back
-from app.safety.reply_checks import claims_action, denies_eligibility
+from app.safety.evidence import (
+    missing_evidence,
+    shows_all_refunded,
+    shows_nothing_to_refund,
+    shows_shipment_problem,
+)
+from app.safety.refund_request import asks_for_money_back, needs_refund_decision
+from app.safety.reply_checks import claims_action, claims_refunded, denies_eligibility
 from app.safety.risk import RiskAssessment, assess
 
 # Format or policy corrections the model gets per run before the run is handed to a human.
@@ -138,6 +150,10 @@ class _State(TypedDict):
     reason: str | None
 
 
+class Node(Protocol):
+    async def __call__(self, state: _State) -> dict[str, Any]: ...
+
+
 async def _no_emit(event: dict[str, Any]) -> None:
     return None
 
@@ -178,6 +194,10 @@ def _build_graph(
 ) -> Any:
     retries = settings.agent_max_retries
     backoff = settings.agent_retry_backoff_seconds
+    deadline = monotonic() + settings.agent_run_time_limit_seconds
+
+    def out_of_time() -> bool:
+        return monotonic() >= deadline
 
     async def record(state: _State, event: dict[str, Any]) -> list[dict[str, Any]]:
         event = {"step": state["llm_calls"], **event}
@@ -193,6 +213,19 @@ def _build_graph(
             "draft_reply": NEEDS_HUMAN_REPLY,
             "reason": reason,
         }
+
+    def in_time(node: Node) -> Node:
+        """The node, unless the run's time is up: then a person takes over.
+
+        Only checked between steps, so a step that has begun, above all a write, is finished.
+        """
+
+        async def checked(state: _State) -> dict[str, Any]:
+            if out_of_time():
+                return await needs_human(state, "time_limit")
+            return await node(state)
+
+        return checked
 
     async def await_approval(state: _State) -> dict[str, Any]:
         reason = "risk_needs_approval"
@@ -333,6 +366,20 @@ def _build_graph(
                     SHIPMENT_PROBLEM_FEEDBACK,
                     "reply_ignores_shipment_problem",
                     no_action_left=state["actions_taken"] >= MAX_ACTIONS_PER_RUN,
+                )
+            if needs_refund_decision(ticket.subject, ticket.body) and not shows_nothing_to_refund(
+                steps
+            ):
+                return await send_back(
+                    state,
+                    update,
+                    REFUND_REQUEST_FEEDBACK,
+                    "reply_ignores_refund_request",
+                    no_action_left=state["actions_taken"] >= MAX_ACTIONS_PER_RUN,
+                )
+            if claims_refunded(reply) and not shows_all_refunded(steps):
+                return await send_back(
+                    state, update, WRONGLY_REFUNDED_FEEDBACK, "reply_wrongly_says_refunded"
                 )
             return {**update, "proposal": None, "reply": reply, "next": "review"}
 
@@ -526,6 +573,8 @@ def _build_graph(
         if assessment.route == "approval":
             return {**update, **(await await_approval(state))}
 
+        if out_of_time():
+            return {**update, **(await needs_human(state, "time_limit"))}
         state, executed = await attempt(state, dry_run=False)
         if executed is None:
             return {**update, **(await needs_human(state, "tool_unavailable"))}
@@ -569,10 +618,10 @@ def _build_graph(
     graph = StateGraph(_State)
     graph.add_node("triage", triage)
     graph.add_node("start", start)
-    graph.add_node("agent", agent)
-    graph.add_node("tools", call_tool)
-    graph.add_node("review", review)
-    graph.add_node("act", act)
+    graph.add_node("agent", in_time(agent))
+    graph.add_node("tools", in_time(call_tool))
+    graph.add_node("review", in_time(review))
+    graph.add_node("act", in_time(act))
     graph.set_entry_point("triage")
     graph.add_conditional_edges("triage", route, ["start", END])
     graph.add_edge("start", "agent")

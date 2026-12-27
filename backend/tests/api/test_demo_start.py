@@ -10,12 +10,10 @@ import pytest
 from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.config import Settings, get_settings
-from app.main import app
 from app.models.business import Customer, Order, Payment, Shipment
 from app.models.demo import DemoSession
 from seed.data import DEMO_CUSTOMERS
-from tests.api.conftest import DemoClient, NewVisitor
+from tests.api.conftest import DemoClient, NewVisitor, use_settings
 
 Sessions = async_sessionmaker[AsyncSession]
 
@@ -34,15 +32,13 @@ async def _session_of(sessionmaker: Sessions, client: DemoClient) -> DemoSession
 @pytest.mark.parametrize(("env", "secure"), [("local", False), ("demo", True), ("prod", True)])
 async def test_cookie_flags(api: NewVisitor, env: Any, secure: bool) -> None:
     client = await api()
-    app.dependency_overrides[get_settings] = lambda: Settings(
-        database_url="postgresql+asyncpg://unused/unused", env=env, reference_now=None
-    )
+    use_settings(env=env, reference_now=None)
 
     response = await client.start_demo()
 
     [cookie] = response.headers.get_list("set-cookie")
     flags = {part.strip().lower() for part in cookie.split(";")[1:]}
-    assert {"httponly", "samesite=lax", "path=/", "max-age=86400"} <= flags
+    assert {"httponly", "samesite=lax", "path=/", "max-age=14400"} <= flags
     assert ("secure" in flags) is secure
 
 
@@ -54,7 +50,7 @@ async def test_only_a_hash_of_the_token_is_stored(api: NewVisitor, sessionmaker:
     assert len(token) >= 43  # 256 random bits
     assert stored.token_hash == hashlib.sha256(token.encode()).hexdigest()
     left = stored.expires_at - datetime.now(UTC)
-    assert timedelta(hours=23, minutes=59) < left <= timedelta(hours=24)
+    assert timedelta(hours=3, minutes=59) < left <= timedelta(hours=4)
     async with sessionmaker() as session:
         rows = (await session.execute(text("SELECT s::text FROM demo_sessions s"))).scalars()
         assert not any(token in row for row in rows)

@@ -12,7 +12,9 @@ from app.api.admin_actions import ApproveFields, Note, PendingOut, ServiceDep, h
 from app.core.config import Settings, get_settings
 from app.core.db import get_session
 from app.demo.access import VisitorDep
-from app.demo.sessions import SESSION_COOKIE, SESSION_LIFETIME, start_demo
+from app.demo.client_ip import ClientIpDep
+from app.demo.origin import check_origin
+from app.demo.sessions import SESSION_COOKIE, start_demo
 
 # Recorded as the reviewer. Visitors have no names, and must not type someone else's.
 VISITOR_REVIEWER = "demo visitor"
@@ -49,16 +51,21 @@ async def start(
     response: Response,
     session: Annotated[AsyncSession, Depends(get_session)],
     settings: Annotated[Settings, Depends(get_settings)],
+    ip: ClientIpDep,
 ) -> DemoStartOut:
     """A new visitor session with its own copy of the demo customers.
 
-    Calling it again gives a fresh copy and ends the session before it.
+    Calling it again gives a fresh copy and ends the session before it. It does not reset any
+    limit: 429 when one is reached.
     """
-    demo = await start_demo(session, old_token=request.cookies.get(SESSION_COOKIE))
+    check_origin(request, settings)
+    demo = await start_demo(
+        session, old_token=request.cookies.get(SESSION_COOKIE), ip=ip, settings=settings
+    )
     response.set_cookie(
         SESSION_COOKIE,
         demo.token,
-        max_age=int(SESSION_LIFETIME.total_seconds()),
+        max_age=settings.demo_session_hours * 3600,
         httponly=True,
         samesite="lax",
         secure=settings.env != "local",

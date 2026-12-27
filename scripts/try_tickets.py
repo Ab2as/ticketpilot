@@ -8,9 +8,11 @@ To try another model for triage, resolver and reviewer, set OLLAMA_MODEL (and le
 LLM_MODEL_* settings unset).
 
 Every ticket starts its own demo (POST /demo/start), so runs do not affect each other and nothing
-is cleared. The copies expire after 24 hours; python -m app.demo.cleanup then removes them. The
-database needs the help articles once: python -m seed.run. It refuses to start unless ENV=local
-and the database is on this machine.
+is cleared. The copies expire after 4 hours; the running API then removes them, or
+python -m app.demo.cleanup. The limits of the public demo are raised for this script only, but its
+tickets count for a running API with the same database (200 per day). The database needs the help
+articles once: python -m seed.run. It refuses to start unless ENV=local and the database is on
+this machine.
 
 The agent runs in this process, from the working tree; the MCP server is the running one.
 """
@@ -44,6 +46,12 @@ from app.main import app
 from app.models.business import Payment, Shipment
 from app.models.support import Action, AgentRun
 
+# More starts and tickets than one visitor may have. Only for the API inside this process.
+RAISED_LIMITS = {
+    name: 1_000_000
+    for name in Settings.model_fields
+    if name.startswith(("demo_tickets_", "demo_runs_", "demo_starts_", "demo_active_"))
+}
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 
@@ -138,6 +146,7 @@ async def visitor(
     settings: Settings, sessions: async_sessionmaker[AsyncSession], runner: AgentRunner
 ) -> AsyncIterator[httpx.AsyncClient]:
     """The API as a browser reaches it, in this process, with this run's settings and agent."""
+    settings = settings.model_copy(update=RAISED_LIMITS)
 
     async def session() -> AsyncIterator[AsyncSession]:
         async with sessions() as opened:
@@ -151,7 +160,9 @@ async def visitor(
     app.dependency_overrides.update(overrides)
     try:
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="https://localhost"
+            transport=httpx.ASGITransport(app=app),
+            base_url="https://localhost",
+            headers={"Origin": settings.allowed_origins[0]},
         ) as client:
             yield client
     finally:

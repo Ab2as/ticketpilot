@@ -2,7 +2,7 @@
 
 import pytest
 
-from app.safety.refund_request import asks_for_money_back
+from app.safety.refund_request import asks_for_money_back, needs_refund_decision
 
 
 @pytest.mark.parametrize(
@@ -74,3 +74,40 @@ def test_other_delivery_tickets_do_not_match(text: str) -> None:
 
 def test_the_subject_and_body_are_read_separately() -> None:
     assert not asks_for_money_back("Paid the money", "Back again: where is my parcel?")
+
+
+@pytest.mark.parametrize(
+    ("subject", "body"),
+    [
+        ("Another refund", "I would like another refund, this time for my delivered order."),
+        ("Refund policy", "I want my money back."),
+        ("Question", "Your refund policy says 30 days, so please refund my order."),
+        ("Order", "Paise wapas karo"),
+        ("Order", "Under your refund policy I am owed the full amount for this order."),
+        ("Order", "As per refund rules, please pay it to my card."),
+        ("Order", "What is your refund policy, I want my money back"),
+        ("Order", "What happened to my refund? Your refund policy says 5 days."),
+        ("Order", "How do I get a refund?"),
+        ("Order", "What I want is my money back under your refund policy"),
+        ("Order", "I don't want a refund as store credit, I want it on my card"),
+        ("Order", "I don't want a refund policy, I want my refund."),
+    ],
+)
+def test_a_request_for_money_needs_a_decision(subject: str, body: str) -> None:
+    assert needs_refund_decision(subject, body)
+
+
+@pytest.mark.parametrize(
+    ("subject", "body"),
+    [
+        ("Refund policy", "What is your refund policy?"),
+        ("Question", "Where can I read the refund rules and the return policy?"),
+        ("Question", "How long do refunds take?"),
+        ("Question", "What is your policy on refunds?"),
+        ("Question", "What is your refund/return policy?"),
+        ("Parcel", "I do not want a refund, just tell me where my parcel is"),
+        ("Parcel", "Where is my parcel?"),
+    ],
+)
+def test_a_general_question_or_a_no_does_not(subject: str, body: str) -> None:
+    assert not needs_refund_decision(subject, body)

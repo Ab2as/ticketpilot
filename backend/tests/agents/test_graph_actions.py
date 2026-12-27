@@ -29,6 +29,7 @@ PAYMENT_ID = "33333333-3333-4333-8333-333333333333"
 RUN_ID = uuid.UUID("44444444-4444-4444-8444-444444444444")
 CAP = 200_000  # ₹2,000
 
+# The ticket asks for a refund, so only replying hands it to a person (test_graph_evidence.py).
 REPLY = reply_step("We found the duplicate charge and a teammate will review it.")
 
 
@@ -77,7 +78,7 @@ async def test_llm_calling_write_tool_directly_is_refused() -> None:
             triage_step(),
             tool_step("issue_refund", payment_id=PAYMENT_ID, amount_paise=500, reason="x"),
             REPLY,
-            review_step(),
+            REPLY,
         ]
     )
     tools = RefundTools()
@@ -88,7 +89,7 @@ async def test_llm_calling_write_tool_directly_is_refused() -> None:
     rejected = [s for s in result.steps if s["type"] == "tool_rejected"]
     assert rejected and rejected[0]["tool"] == "issue_refund"
     assert "propose" in rejected[0]["error"]
-    assert result.outcome == "replied"
+    assert (result.outcome, result.reason) == ("needs_human", "reply_ignores_refund_request")
 
 
 async def test_proposal_is_dry_run_then_executed_with_graph_built_key() -> None:
@@ -174,16 +175,14 @@ async def test_proposal_for_another_tool_is_rejected() -> None:
     ],
 )
 async def test_failed_dry_run_is_not_executed(dry_run: ToolResult) -> None:
-    llm = FakeLLM(
-        [triage_step(), propose_refund_step(PAYMENT_ID, 500), review_step(), REPLY, review_step()]
-    )
+    llm = FakeLLM([triage_step(), propose_refund_step(PAYMENT_ID, 500), review_step(), REPLY])
     tools = RefundTools(dry_run=dry_run)
 
     result = await _run(llm, tools)
 
     assert _refund_calls(tools) == [_expected_args(dry_run=True)]
     assert "action_executed" not in [s["type"] for s in result.steps]
-    assert result.outcome == "replied"
+    assert (result.outcome, result.reason) == ("needs_human", "reply_ignores_refund_request")
 
 
 async def test_second_proposal_in_one_run_goes_to_human() -> None:
@@ -456,7 +455,7 @@ async def test_failed_risk_record_does_not_execute() -> None:
 
 async def test_llm_calling_record_risk_directly_is_refused() -> None:
     llm = FakeLLM(
-        [triage_step(), tool_step("record_risk", risk_score=0, route="auto"), REPLY, review_step()]
+        [triage_step(), tool_step("record_risk", risk_score=0, route="auto"), REPLY, REPLY]
     )
     tools = RefundTools()
 
@@ -471,7 +470,7 @@ async def test_llm_calling_another_write_tool_is_refused(tool: str) -> None:
     step = tool_step(tool, idempotency_key=f"{RUN_ID}:0", requested_by="x")
     tools = FakeTools()
 
-    result = await _run(FakeLLM([triage_step(), step, REPLY, review_step()]), tools)
+    result = await _run(FakeLLM([triage_step(), step, REPLY, REPLY]), tools)
 
     assert _calls_to(tools, tool) == []
     [rejected] = [s for s in result.steps if s["type"] == "tool_rejected"]
