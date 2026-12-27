@@ -68,13 +68,27 @@ def shows_shipment_problem(steps: list[dict[str, Any]]) -> bool:
     return any(status in _PROBLEMS and order not in settled for order, status in shipments)
 
 
+def shows_nothing_to_refund(steps: list[dict[str, Any]]) -> bool:
+    """Whether the run proves that the customer has no payment left to refund.
+
+    It takes a complete list for the customer, not for one order, and no open payment in any
+    result. Failed and pending payments took no money and do not count.
+    """
+    statuses, complete = _charged(steps)
+    return complete and all(status == PaymentStatus.REFUNDED.value for status in statuses)
+
+
 def shows_all_refunded(steps: list[dict[str, Any]]) -> bool:
-    """Whether the run proves that the customer has no payment left that was not refunded.
+    """Whether the run proves that the customer paid and got all of it back.
 
     A reply does not say in a checkable way which order it means, and the model may have looked
-    at the wrong one. So it takes a complete list for the customer, not for one order, and no
-    open payment in any result. Failed and pending payments took no money and do not count.
+    at the wrong one, so this is about all their payments.
     """
+    return bool(_charged(steps)[0]) and shows_nothing_to_refund(steps)
+
+
+def _charged(steps: list[dict[str, Any]]) -> tuple[list[Any], bool]:
+    """The status of every payment seen that took money, and whether any list was complete."""
     statuses: list[Any] = []
     complete = False
     one_order = False
@@ -87,9 +101,7 @@ def shows_all_refunded(steps: list[dict[str, Any]]) -> bool:
                 continue
             statuses += [p.get("status") for p in payments if isinstance(p, dict)]
             complete = complete or (data.get("has_more") is False and not one_order)
-    charged = [status for status in statuses if status not in _NOT_CHARGED]
-    refunded = all(status == PaymentStatus.REFUNDED.value for status in charged)
-    return complete and bool(charged) and refunded
+    return [status for status in statuses if status not in _NOT_CHARGED], complete
 
 
 def _order_lists(steps: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:

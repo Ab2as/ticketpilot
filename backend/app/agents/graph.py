@@ -27,6 +27,8 @@ Safety in code, not only in the prompt:
   money back;
 - a reply needs the tool result its triage category calls for, and cannot be all a delivery
   ticket gets when a shipment is lost or delayed (app/safety/evidence.py);
+- a reply, whatever it says, cannot be all a customer gets who asks for money back, unless a
+  complete list of their payments shows nothing left to refund;
 - a reply that says the customer was already refunded needs a complete list of their payments
   with none left to refund;
 - customer_id comes from the ticket record and is injected into every tool call;
@@ -62,6 +64,7 @@ from app.agents.prompts.resolver import (
     ACTION_CLAIM_FEEDBACK,
     ELIGIBILITY_FEEDBACK,
     INVALID_OUTPUT_FEEDBACK,
+    REFUND_REQUEST_FEEDBACK,
     SHIPMENT_PROBLEM_FEEDBACK,
     SYSTEM_PROMPT,
     WRONGLY_REFUNDED_FEEDBACK,
@@ -77,8 +80,13 @@ from app.agents.triage import TriageResult, run_triage
 from app.core.config import Settings
 from app.core.llm import ChatMessage, LLMProvider
 from app.models.enums import TicketCategory
-from app.safety.evidence import missing_evidence, shows_all_refunded, shows_shipment_problem
-from app.safety.refund_request import asks_for_money_back
+from app.safety.evidence import (
+    missing_evidence,
+    shows_all_refunded,
+    shows_nothing_to_refund,
+    shows_shipment_problem,
+)
+from app.safety.refund_request import asks_for_money_back, needs_refund_decision
 from app.safety.reply_checks import claims_action, claims_refunded, denies_eligibility
 from app.safety.risk import RiskAssessment, assess
 
@@ -335,6 +343,16 @@ def _build_graph(
                     update,
                     SHIPMENT_PROBLEM_FEEDBACK,
                     "reply_ignores_shipment_problem",
+                    no_action_left=state["actions_taken"] >= MAX_ACTIONS_PER_RUN,
+                )
+            if needs_refund_decision(ticket.subject, ticket.body) and not shows_nothing_to_refund(
+                steps
+            ):
+                return await send_back(
+                    state,
+                    update,
+                    REFUND_REQUEST_FEEDBACK,
+                    "reply_ignores_refund_request",
                     no_action_left=state["actions_taken"] >= MAX_ACTIONS_PER_RUN,
                 )
             if claims_refunded(reply) and not shows_all_refunded(steps):

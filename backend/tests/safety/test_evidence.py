@@ -5,7 +5,12 @@ from typing import Any
 import pytest
 
 from app.models.enums import ShipmentStatus, TicketCategory
-from app.safety.evidence import missing_evidence, shows_all_refunded, shows_shipment_problem
+from app.safety.evidence import (
+    missing_evidence,
+    shows_all_refunded,
+    shows_nothing_to_refund,
+    shows_shipment_problem,
+)
 
 
 def _result(tool: str, data: Any = None, ok: bool = True) -> dict[str, Any]:
@@ -173,3 +178,22 @@ def test_a_complete_list_of_refunded_payments_shows_all_refunded(
 )
 def test_an_open_payment_or_an_incomplete_list_does_not(steps: list[dict[str, Any]]) -> None:
     assert not shows_all_refunded(steps)
+
+
+@pytest.mark.parametrize(
+    ("steps", "nothing_left"),
+    [
+        ([_payments("refunded")], True),
+        ([_payments()], True),
+        ([_payments("failed", "pending")], True),
+        ([], False),
+        ([_payments("refunded", "succeeded")], False),
+        ([_payments("partially_refunded")], False),
+        ([_payments("refunded", has_more=True)], False),
+        ([_call("get_payments", order_id="o"), _payments("refunded")], False),
+    ],
+)
+def test_nothing_to_refund_needs_a_complete_list_without_open_payments(
+    steps: list[dict[str, Any]], nothing_left: bool
+) -> None:
+    assert shows_nothing_to_refund(steps) is nothing_left

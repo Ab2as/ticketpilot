@@ -73,16 +73,22 @@ def denies_eligibility(text: str) -> bool:
 
 
 # Between the verb and "refunded": "were all returned and fully refunded".
-_HOW = r"(?:(?:all|both|also|now|already|since|then|been|returned|and|fully|completely)\s+){0,5}"
+_HOW = (
+    r"(?:(?:all|both|also|now|already|since|then|been|returned|and|"
+    r"fully|completely|successfully)\s+){0,5}"
+)
 _REFUND = r"refund\b(?!\s+(?:request|policy))"
+# From "refund" to its verb: no other subject and no "not" in between.
+_SAME_REFUND = rf"(?:(?!\b(?:that|which|because|since|once|as|not|never|\w+n{_APOS}t)\b).)*"
 _REFUNDED_PATTERNS = [
     # "was refunded on Monday", "it has already been fully refunded"
     rf"\b(?:was|were|been|already)\s+{_HOW}refunded\b",
     # "the payment is fully refunded". Not "opened items are refunded after inspection".
     r"\bis\s+(?:now\s+)?(?:fully|completely)\s+refunded\b",
     rf"\b(?:your|both|these|those|they)\b.*\bare\s+{_HOW}refunded\b",
+    r"\b(?:your|this)\b.*\b(?:is|shows\s+as)\s+(?:now\s+)?refunded\b",
     # "a refund for this order was already issued"
-    rf"\b{_REFUND}(?:(?!\b(?:that|which)\b).)*\b(?:was|were|already)\s+(?:already\s+)?"
+    rf"\b{_REFUND}{_SAME_REFUND}\b(?:was|were|been|already)\s+(?:\w+ly\s+)?"
     r"(?:issued|processed|made|sent|completed|paid|given|credited)\b",
     # "already processed for a full refund", "you received a full refund"
     rf"\b(?:was|were|been|already)\s+(?:\w+\s+)?processed\s+for\s+(?:a\s+)?(?:full\s+)?{_REFUND}",
@@ -91,7 +97,8 @@ _REFUNDED_PATTERNS = [
 _REFUNDED = re.compile("|".join(f"(?:{p})" for p in _REFUNDED_PATTERNS), re.IGNORECASE)
 # Before the match, in the same part of the sentence: "has not been", "none of them were".
 _NO_CLAIM = re.compile(
-    rf"(?:{_NOT}|\bnever)\s+(?:\w+\s+)?$|\b(?:none|neither|if|whether)\b(?!.*\b(?:and|but)\b)",
+    rf"(?:{_NOT}|\bnever)\s+(?:\w+\s+)?$|\b(?:no|partial)\s+(?:\w+\s+)?$|\bno\s+record\b"
+    r"|\b(?:none|neither|if|whether)\b(?!.*\b(?:and|but)\b)",
     re.IGNORECASE,
 )
 _CLAUSE_END = re.compile(r"[;!?\n]|[.,](?!\d)")  # not inside "₹1,359.00"
